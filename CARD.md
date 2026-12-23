@@ -5,7 +5,7 @@ status: active
 updated: 2026-12-19
 summary: macOS menu-bar app for local-only Kokoro TTS and Parakeet/Whisper dictation (Apple Silicon), with PDF/LaTeX/Markdown text cleanup, filler removal, and optional dictation LLM cleanup.
 uses: []
-repository: github.com/DoughRing/quoth
+repository: git.dromey.ca/CODE/quoth
 ---
 
 # Quoth — menu-bar text-to-speech reader and dictation
