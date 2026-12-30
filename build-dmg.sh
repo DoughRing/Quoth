@@ -101,9 +101,11 @@ APP="$BUILD/Quoth.app"
 cp -R "$BUILT_APP" "$APP"
 
 # Keep the public app name and executable name stable even if the Tauri config
-# used a lowercase product name.
-if [ ! -x "$APP/Contents/MacOS/Quoth" ] && [ -x "$APP/Contents/MacOS/quoth" ]; then
-    mv "$APP/Contents/MacOS/quoth" "$APP/Contents/MacOS/Quoth"
+# used a lowercase product name. Use a temporary name because macOS volumes are
+# commonly case-insensitive; a single mv may not change the directory-entry case.
+if [ -x "$APP/Contents/MacOS/quoth" ]; then
+    mv "$APP/Contents/MacOS/quoth" "$APP/Contents/MacOS/quoth.rename-tmp"
+    mv "$APP/Contents/MacOS/quoth.rename-tmp" "$APP/Contents/MacOS/Quoth"
 fi
 if [ ! -x "$APP/Contents/MacOS/Quoth" ]; then
     echo "Error: the Tauri bundle does not contain Contents/MacOS/Quoth." >&2
@@ -177,6 +179,7 @@ if [ -f "$APP/Contents/Resources/quoth-audio" ]; then
     codesign --force --sign "$SIGN_ID" "$APP/Contents/Resources/quoth-audio" 2>/dev/null || true
 fi
 codesign --force --sign "$SIGN_ID" --identifier com.quoth.app "$APP" 2>/dev/null || true
+codesign --verify --deep --strict "$APP"
 echo "  Signed with: $SIGN_ID"
 
 # 4. Package the DMG: the app + an /Applications symlink for drag-to-install.

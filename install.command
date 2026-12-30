@@ -630,8 +630,11 @@ if [ "$settings_result" = "Install" ]; then
         rm -rf "$APP_BUNDLE"
         mkdir -p "$HOME/Applications"
         cp -R "$_BUILT_APP" "$APP_BUNDLE"
-        if [ ! -x "$APP_BINARY" ] && [ -x "$APP_BUNDLE/Contents/MacOS/quoth" ]; then
-            mv "$APP_BUNDLE/Contents/MacOS/quoth" "$APP_BINARY"
+        # Use a temporary name so the executable's case changes correctly on
+        # case-insensitive macOS volumes as well as case-sensitive filesystems.
+        if [ -x "$APP_BUNDLE/Contents/MacOS/quoth" ]; then
+            mv "$APP_BUNDLE/Contents/MacOS/quoth" "$APP_BUNDLE/Contents/MacOS/quoth.rename-tmp"
+            mv "$APP_BUNDLE/Contents/MacOS/quoth.rename-tmp" "$APP_BINARY"
         fi
         if [ ! -x "$APP_BINARY" ]; then
             printf '  \033[31m✗\033[0m  The Tauri bundle has no Quoth executable\n'
