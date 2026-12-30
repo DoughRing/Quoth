@@ -4,6 +4,15 @@
 Architecture: source detection -> front-end -> shared back-end.
 Each front-end converts its source format into clean prose.
 The back-end never knows the source.
+
+Usage:
+  python3 normalize.py [--frontend-only]
+
+--frontend-only runs source detection and the selected PDF, LaTeX, or
+Markdown front end, then skips the shared generic back-end phases.  The
+downstream zyphra-textnorm Rust pipeline performs spoken-form normalization
+afterward, avoiding double normalization.  Without the flag, the full
+pipeline is unchanged.
 """
 import re, sys, unicodedata as _ud, ftfy
 
@@ -39,9 +48,29 @@ _NUM_CONTEXT_WORDS = frozenset({
     'and','or','to','from','through','between','versus','times','equals',
     'another','other','further','additional','remaining',
     'next','last','first','every','each',
+    # Ordinary numeric contexts must not be mistaken for citation markers.
+    'is','are','was','were','be','been','has','have','had','the',
+    'plus','minus','equal','divided','into','per',
+    'reference','references','equation','equations','complex','subunit','chain',
+    'figures','sections','chapters','numbers',
+})
+# These words commonly form identifiers such as version22 and sqlite22.  A
+# glued digit pair is not, by itself, enough evidence of a PDF citation.
+_TECHNICAL_TOKEN_WORDS = frozenset({
+    'version','sqlite','numpy','llama','log','mp','sha','ipv','omega',
+    'python','rust','bash','git','docker','kubernetes','torch','tensorflow',
+    'pytorch','java','javascript','typescript','react','node','npm','pip',
+    'gcc','clang','cuda',
 })
 _CF_ALT = '|'.join(sorted(_CITATION_FOLLOWERS, key=len, reverse=True))
-_CITE_PAT = re.compile(r'(\w+) (\d{1,2}) (?=(' + _CF_ALT + r')\b)')
+# Allow the extra whitespace left by front-end math conversion.  Without this,
+# the first pass misses a citation and the second pass removes it after _phaseD.
+_CITE_PAT = re.compile(r'(\w+)[ \t]+(\d{1,2})[ \t]+(?=(' + _CF_ALT + r')\b)')
+
+def _technical_word_before(m):
+    """Return whether the word immediately before a citation match is technical."""
+    word = re.search(r'([A-Za-z]+)$', m.string[:m.start()])
+    return bool(word and word.group(1).lower() in _TECHNICAL_TOKEN_WORDS)
 
 _FRAC = {'\u00bd':'one half','\u2153':'one third','\u00bc':'one quarter',
   '\u00be':'three quarters','\u2154':'two thirds','\u2155':'one fifth',
@@ -83,6 +112,22 @@ _CHEM_RE = re.compile(r'\b(' + '|'.join(sorted(_CHEM, key=len, reverse=True)) + 
 
 # ── Source detection ──────────────────────────────────────────────
 
+_INLINE_MATH_RE = re.compile(r'(?<!\$)\$([^\$\n]+)\$(?!\$)')
+
+def _looks_like_latex_math(expr):
+    """Distinguish math delimiters from two ordinary currency amounts."""
+    expr = expr.strip()
+    if not expr:
+        return False
+    # Commands, operators, and sub/superscripts are unambiguous math syntax.
+    if re.search(r'\\[a-zA-Z]+|[\^_=<>+*/\-]', expr):
+        return True
+    # A single variable, word, number, or simple function application is also
+    # useful in a partial selection such as "$x$" or "$f(x)$".
+    if re.fullmatch(r'(?:[A-Za-z]+|\d+(?:\.\d+)?|[A-Za-z]\s*\([^)]*\))', expr):
+        return True
+    return False
+
 def _is_latex(t):
     """Score-based LaTeX detection with high-confidence guard + negative signals."""
     score = 0
@@ -90,14 +135,18 @@ def _is_latex(t):
     # Negative signals: PDF artifacts mean this is almost certainly NOT LaTeX source.
     if any(c in t for c in '\ufb00\ufb01\ufb02\ufb03\ufb04'):
         score -= 5
-    # Negative signal: ATX headings are Markdown, not LaTeX.
+    # Negative signals: Markdown constructs are not LaTeX, even when the
+    # same selection also contains dollar-delimited math.
     if re.search(r'^#{1,6}\s', t, re.MULTILINE):
+        score -= 3
+    if re.search(r'(?:\*\*[^*\n]+\*\*|__[^\n_]+__|\[[^\]]+\]\([^)]+\)|\[\[[^\]]+\]\])', t):
         score -= 3
     # High-confidence signals (score >= 2).
     if re.search(r'\\(?:begin|end)\{', t):        score += 3; has_high = True
     if re.search(r'\\\w+\{', t):                   score += 2; has_high = True
     if re.search(r'\$\$|\\\[|\\\(', t):            score += 2; has_high = True
-    if re.search(r'(?<!\$)\$[^\$\n]+\$(?!\$)', t): score += 2; has_high = True
+    if any(_looks_like_latex_math(m.group(1)) for m in _INLINE_MATH_RE.finditer(t)):
+        score += 2; has_high = True
     if re.search(r'\\(?:frac|sum|int|prod|lim|sqrt|alpha|beta|gamma|delta|theta|lambda|mu|sigma|omega)\b', t):
         score += 2; has_high = True
     if re.search(r'\\(?:cite|ref|section)\{', t):  score += 2; has_high = True
@@ -106,7 +155,9 @@ def _is_latex(t):
     if has_high:
         if re.search(r'\\[a-zA-Z]+', t):            score += 1
         if re.search(r'^\s*%', t, re.MULTILINE):     score += 1
-    return score >= 3
+    # A single unambiguous construct is enough for a partial selection.  The
+    # old threshold of three missed isolated headings, links, and inline math.
+    return score >= 2
 
 def _is_markdown(t):
     """Score-based Markdown detection with high-confidence guard."""
@@ -116,6 +167,7 @@ def _is_markdown(t):
     if re.search(r'^```', t, re.MULTILINE):              score += 3; has_high = True
     if re.search(r'^#{1,6}\s', t, re.MULTILINE):          score += 2; has_high = True
     if re.search(r'\*\*[^*]+\*\*', t):                    score += 2; has_high = True
+    if re.search(r'__[^\n_]+__', t):                       score += 2; has_high = True
     if re.search(r'\[[^\]]+\]\([^)]+\)', t):               score += 2; has_high = True
     if re.search(r'!\[[^\]]*\]\([^)]+\)', t):              score += 2; has_high = True
     if re.search(r'\[\[[^\]]+\]\]', t):                    score += 2; has_high = True
@@ -127,7 +179,8 @@ def _is_markdown(t):
         if re.search(r'^>\s', t, re.MULTILINE):             score += 1
         if re.search(r'^---\s*$', t, re.MULTILINE):         score += 1
         if re.search(r'`[^`]+`', t):                        score += 1
-    return score >= 3
+    # A single unambiguous construct is enough for a partial selection.
+    return score >= 2
 
 # ── Markdown front-end ────────────────────────────────────────────
 
@@ -836,11 +889,23 @@ def _frontend_pdf(t):
     # Superscript citations copied from PDF with a space: "estimates 2 ." or "rates 1,3,5 ."
     # The space before punctuation is the telltale PDF superscript extraction artifact.
     t = re.sub(r'(?<=[a-z]) (\d{1,3}(?:\s*,\s*\d{1,3})*)(?= [.,;:?!])', '', t)
-    # Glued superscript citations: forests11. → forests.
-    t = re.sub(r'(?<=[a-z]{4})\d{2,3}(?=[.,;:?!)\]\s]|$)', '', t)
+    # Glued superscript citations: forests11. → forests.  Keep identifiers
+    # such as version22 and sqlite22 intact.
+    def _glued_citation(m):
+        return m.group() if _technical_word_before(m) else ''
+    t = re.sub(r'(?<=[a-z]{4})\d{2,3}(?=[.,;:?!)\]\s]|$)', _glued_citation, t)
     # Post-period superscript citations: automation.1,2 The → automation. The
     # 4+ lowercase before period excludes abbreviations (Fig.3, Ref.4, Eq.2, Sect.7).
-    t = re.sub(r'(?<=[a-z]{4})\.\d{1,3}(?:\s*[,\u2013\u2014-]\s*\d{1,3})*(?=\s+[A-Z])', '.', t)
+    def _post_period_citation(m):
+        return m.group() if _technical_word_before(m) else '.'
+    t = re.sub(r'(?<=[a-z]{4})\.\d{1,3}(?:\s*[,\u2013\u2014-]\s*\d{1,3})*(?=\s+[A-Z])', _post_period_citation, t)
+    # Remove a superscript citation before the generic exponent expansion.
+    # Otherwise "study¹ found" becomes "study to the 1 found" and the
+    # back-end can only remove the digit, leaving the words "to the" behind.
+    def _sup_citation(m):
+        return m.group() if _technical_word_before(m) else ' '
+    t = re.sub(r'(?<=[a-z]{4})(' + _SUP_RE + r')[ \t]+(?=(' + _CF_ALT + r')\b)',
+               _sup_citation, t)
     # Scientific notation: 1.5 x 10^-3 spoken as full phrase.
     def _sci(m):
         raw = m.group(2)
@@ -907,7 +972,7 @@ def _phaseA(t):
     def _verbalize_url(m):
         s = m.group()
         trail = ''
-        while s and s[-1] in '.,;:?!)\]\x22\x27':
+        while s and s[-1] in '.,;:?!)\\]\x22\x27':
             trail = s[-1] + trail
             s = s[:-1]
         s = s.replace('/', ' slash ')
@@ -919,13 +984,20 @@ def _phaseA(t):
     t = re.sub(r'https?://\S+', '', t)
     t = re.sub(r'(?i)\bdoi:\s*\S+', '', t)
     # Citation references (scientific papers).
-    t = re.sub(r'(?<=[a-z]{4})\d+(?:\s*[,\u2013\u2014-]\s*\d+)+(?=[\s.,;:?!\x27\x22)\]]|$)', '', t)
+    def _bare_citation(m):
+        return m.group() if _technical_word_before(m) else ''
+    t = re.sub(r'(?<=[a-z]{4})\d+(?:\s*[,\u2013\u2014-]\s*\d+)+(?=[\s.,;:?!\x27\x22)\]]|$)', _bare_citation, t)
     t = re.sub(r'(?<=et al\.)\d+(?:\s*[,\u2013\u2014-]\s*\d+)*', '', t)
     t = re.sub(r'\s*\[\d+(?:\s*[,;\u2013\u2014-]\s*\d+)*\]\s*', ' ', t)
     # Mid-sentence superscript citations: "study 4 that" → "study that".
     def _check_cite(m):
         prev = m.group(1).lower()
-        if prev in _NUM_CONTEXT_WORDS or m.group(1).isdigit():
+        following = m.string[m.end():]
+        # A number followed by another number is usually prose or arithmetic,
+        # not a superscript citation (for example, "prices 5 and 6").
+        numeric_follower = re.match(r'(?:' + _CF_ALT + r')\b[ \t]+\d', following)
+        if (prev in _NUM_CONTEXT_WORDS or prev in _TECHNICAL_TOKEN_WORDS
+                or m.group(1).isdigit() or numeric_follower):
             return m.group(0)
         return m.group(1) + ' '
     t = _CITE_PAT.sub(_check_cite, t)
@@ -1189,6 +1261,10 @@ def _phaseD(t):
 
 # ── Main pipeline ────────────────────────────────────────────────
 
+# Opt in to front-end-only processing for the Rust preprocessing pipeline.
+# Unknown arguments remain ignored, as they were before the flag was added.
+FRONTEND_ONLY = '--frontend-only' in sys.argv[1:]
+
 t = sys.stdin.read()
 
 # Source detection.
@@ -1208,11 +1284,13 @@ elif frontend == 'markdown':
 elif frontend == 'pdf':
     t = _frontend_pdf(t)
 
-# Shared back-end: source-agnostic normalization.
-t = _phase0(t)
-t = _phaseA(t)
-t = _phaseB(t)
-t = _phaseC(t)
-t = _phaseD(t)
+# Shared back-end: source-agnostic normalization.  The Rust pipeline runs
+# zyphra-textnorm afterward when --frontend-only is requested.
+if not FRONTEND_ONLY:
+    t = _phase0(t)
+    t = _phaseA(t)
+    t = _phaseB(t)
+    t = _phaseC(t)
+    t = _phaseD(t)
 
 sys.stdout.write(t)

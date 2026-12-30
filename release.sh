@@ -8,10 +8,10 @@
 # Steps:
 #   1. Extracts the section for the given version from CHANGELOG.md
 #   2. Appends a standard GitHub footer
-#   3. Builds a signed DMG via build-dmg.sh (pre-built app — no on-device compile)
+#   3. Builds a signed Rust/Tauri DMG via build-dmg.sh (pre-built app for users)
 #   4. Creates a draft release (or updates if it already exists)
 #
-# Publish manually: gh release edit v<version> --draft=false
+# Publish manually: gh release edit v<version> --repo DoughRing/Quoth --draft=false
 
 set -euo pipefail
 
@@ -23,6 +23,7 @@ if [ -z "$VERSION" ]; then
 fi
 
 TAG="v$VERSION"
+REPO="DoughRing/Quoth"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHANGELOG="$SCRIPT_DIR/CHANGELOG.md"
 
@@ -54,11 +55,11 @@ NOTES="$NOTES
 
 **Getting started:** download \`quoth.dmg\`, drag **Quoth** to Applications, then right-click it → **Open** the first time.
 
-See the [README](https://github.com/DoughRing/quoth#readme) for full documentation."
+See the [README](https://github.com/DoughRing/Quoth#readme) for full documentation."
 
 # ── Build the DMG ─────────────────────────────────────────────────────
-# build-dmg.sh compiles the app, bundles the helper scripts, signs it, and
-# packages a DMG.  Two assets: the versioned name (quoth-v1.2.0.dmg) for the
+# build-dmg.sh builds the Rust/Tauri app, bundles the helper scripts, signs it,
+# and packages a DMG. Two assets: the versioned name (quoth-v1.2.0.dmg) for the
 # release page, plus a stable "quoth.dmg" so
 # releases/latest/download/quoth.dmg keeps working.
 bash "$SCRIPT_DIR/build-dmg.sh" "$VERSION"
@@ -70,17 +71,19 @@ STABLE_DMG="$_TMPDIR/quoth.dmg"
 cp "$DMG" "$STABLE_DMG"
 
 # ── Create or update release ─────────────────────────────────────────
-if gh release view "$TAG" &>/dev/null; then
+# Always use the renamed public repository, even in an older local clone.
+if gh release view "$TAG" --repo "$REPO" &>/dev/null; then
     echo "Updating existing release $TAG..."
-    gh release edit "$TAG" --title "Quoth $TAG" --notes "$NOTES"
+    gh release edit "$TAG" --repo "$REPO" --title "Quoth $TAG" --notes "$NOTES"
     # Remove old assets (legacy zip names + current dmg names)
-    gh release delete-asset "$TAG" quoth.zip --yes 2>/dev/null || true
-    gh release delete-asset "$TAG" quoth.dmg --yes 2>/dev/null || true
-    gh release delete-asset "$TAG" "$ASSET_NAME" --yes 2>/dev/null || true
-    gh release upload "$TAG" "$DMG" "$STABLE_DMG"
+    gh release delete-asset "$TAG" quoth.zip --repo "$REPO" --yes 2>/dev/null || true
+    gh release delete-asset "$TAG" quoth.dmg --repo "$REPO" --yes 2>/dev/null || true
+    gh release delete-asset "$TAG" "$ASSET_NAME" --repo "$REPO" --yes 2>/dev/null || true
+    gh release upload "$TAG" "$DMG" "$STABLE_DMG" --repo "$REPO"
 else
     echo "Creating draft release $TAG..."
     gh release create "$TAG" "$DMG" "$STABLE_DMG" \
+        --repo "$REPO" \
         --title "Quoth $TAG" \
         --draft \
         --notes "$NOTES"
@@ -91,4 +94,4 @@ rm -f "$DMG"
 
 echo ""
 echo "Release $TAG ready."
-echo "To publish: gh release edit $TAG --draft=false"
+echo "To publish: gh release edit $TAG --repo $REPO --draft=false"

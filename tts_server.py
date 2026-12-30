@@ -45,6 +45,12 @@ MODEL_ID = "mlx-community/Kokoro-82M-bf16"
 # pin exists.
 REQUIRED_MLX_AUDIO = "0.4.4"
 
+# A single request can yield multiple audio segments when the model splits on
+# newlines or long text.  Keep a short silence at those boundaries instead of
+# concatenating the waveforms into one run-on sound.  The shell's sentence pause
+# remains the outer playback control; this is only the intra-request fallback.
+SEGMENT_PAUSE_MS = 100
+
 # ── Logging ──────────────────────────────────────────────────────────
 
 
@@ -321,6 +327,35 @@ class CancelledError(Exception):
     pass
 
 
+def _concatenate_with_pauses(segments, sample_rates, pause_ms=SEGMENT_PAUSE_MS):
+    """Join generated segments, retaining a short pause at audible boundaries."""
+    import numpy as np
+
+    if not segments:
+        raise RuntimeError("model produced no audio")
+
+    # Kokoro currently uses one rate for a request.  If a future model changes
+    # rates, retain the old concatenation behavior and only add silence where
+    # the adjacent segments use the same rate.
+    sample_rate = sample_rates[-1]
+    chunks = []
+    for index, segment in enumerate(segments):
+        pause_frames = 0
+        if index and sample_rates[index] == sample_rates[index - 1]:
+            pause_frames = max(
+                0, int(round(sample_rates[index] * pause_ms / 1000))
+            )
+        if (
+            pause_frames
+            and segment.size
+            and segments[index - 1].size
+        ):
+            chunks.append(np.zeros(pause_frames, dtype=segment.dtype))
+        chunks.append(segment)
+    audio = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+    return audio, sample_rate
+
+
 def generate_audio(text, voice, speed, lang_code, cancel_check=None):
     """Generate a WAV file from text.  Returns the file path.
 
@@ -345,17 +380,20 @@ def generate_audio(text, voice, speed, lang_code, cancel_check=None):
         )
 
         segments = []
-        sample_rate = None
+        sample_rates = []
         for result in results:
             if cancel_check and cancel_check():
                 raise CancelledError("client disconnected")
-            segments.append(np.array(result.audio))
-            sample_rate = result.sample_rate
+            segment = np.array(result.audio)
+            if segment.size == 0:
+                continue
+            segments.append(segment)
+            sample_rates.append(result.sample_rate)
 
-        if not segments or sample_rate is None:
+        if not segments:
             raise RuntimeError("model produced no audio")
 
-        audio = np.concatenate(segments) if len(segments) > 1 else segments[0]
+        audio, sample_rate = _concatenate_with_pauses(segments, sample_rates)
         audio_write(out_path, audio, sample_rate, format="wav")
 
         if not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:

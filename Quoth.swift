@@ -35,7 +35,96 @@ private let speakPath  = (NSHomeDirectory() as NSString).appendingPathComponent(
 
 // MARK: - Config model
 
-struct Config {
+/// A global keyboard shortcut.  The raw modifier value is persisted so the
+/// config file remains a simple, human-editable key=value format.
+struct GlobalHotkey: Equatable {
+    var keyCode: Int64
+    var modifiers: NSEvent.ModifierFlags
+
+    static let readAloudDefault = GlobalHotkey(keyCode: 44, modifiers: [.option, .shift]) // ⌥⇧/
+    static let dictateDefault    = GlobalHotkey(keyCode: 39, modifiers: [.option, .shift]) // ⌥⇧'
+    static let pauseDefault      = GlobalHotkey(keyCode: 49, modifiers: [.option])        // ⌥Space
+
+    static func parse(_ value: String) -> GlobalHotkey? {
+        let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              let code = Int64(String(parts[0])),
+              let rawModifiers = UInt(String(parts[1])),
+              code >= 0 else { return nil }
+        let modifiers = NSEvent.ModifierFlags(rawValue: rawModifiers)
+            .intersection([.control, .option, .shift, .command])
+        // A modifier-less global shortcut would swallow ordinary typing.
+        guard !modifiers.isEmpty else { return nil }
+        return GlobalHotkey(keyCode: code, modifiers: modifiers)
+    }
+
+    private var cgModifiers: CGEventFlags {
+        var result: CGEventFlags = []
+        if modifiers.contains(.control) { result.insert(.maskControl) }
+        if modifiers.contains(.option)  { result.insert(.maskAlternate) }
+        if modifiers.contains(.shift)   { result.insert(.maskShift) }
+        if modifiers.contains(.command) { result.insert(.maskCommand) }
+        return result
+    }
+
+    func matches(keyCode: Int64, flags: CGEventFlags) -> Bool {
+        let supported: CGEventFlags = [.maskControl, .maskAlternate, .maskShift, .maskCommand]
+        return self.keyCode == keyCode && flags.intersection(supported) == cgModifiers
+    }
+}
+
+private func hotkeyKeyName(_ code: Int64) -> String {
+    // ANSI virtual key codes.  Unknown codes still get a usable label in the
+    // Hotkeys panel rather than making the shortcut impossible to configure.
+    let names: [Int64: String] = [
+        0: "a", 1: "s", 2: "d", 3: "f", 4: "h", 5: "g", 6: "z", 7: "x",
+        8: "c", 9: "v", 11: "b", 12: "q", 13: "w", 14: "e", 15: "r",
+        16: "y", 17: "t", 18: "1", 19: "2", 20: "3", 21: "4", 22: "6",
+        23: "5", 24: "=", 25: "9", 26: "7", 27: "-", 28: "8", 29: "0",
+        30: "]", 31: "o", 32: "u", 33: "[", 34: "i", 35: "p", 37: "l",
+        38: "j", 39: "'", 40: "k", 41: ";", 42: "\\", 43: ",", 44: "/",
+        45: "n", 46: "m", 47: ".", 48: "Tab", 49: "Space", 51: "Delete",
+        53: "Escape", 36: "Return", 76: "Enter", 117: "Forward Delete",
+        123: "Left Arrow", 124: "Right Arrow", 125: "Down Arrow", 126: "Up Arrow",
+        115: "Home", 119: "End", 116: "Page Up", 121: "Page Down",
+    ]
+    return names[code] ?? "Key \(code)"
+}
+
+private func hotkeyLabel(_ hotkey: GlobalHotkey) -> String {
+    var label = ""
+    if hotkey.modifiers.contains(.control) { label += "⌃" }
+    if hotkey.modifiers.contains(.option)  { label += "⌥" }
+    if hotkey.modifiers.contains(.shift)   { label += "⇧" }
+    if hotkey.modifiers.contains(.command) { label += "⌘" }
+    return label + hotkeyKeyName(hotkey.keyCode)
+}
+
+/// A button that captures the next modified key combination instead of performing
+/// its normal button action.  The Hotkeys alert suspends the global event tap
+/// while this control is in use, so every chord reaches the panel.
+final class HotkeyCaptureButton: NSButton {
+    var onCapture: ((GlobalHotkey) -> Void)?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    @objc func captureClicked() {
+        window?.makeFirstResponder(self)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection([.control, .option, .shift, .command])
+        let keyCode = Int64(event.keyCode)
+        // Modifier-only keyDown events are not useful global shortcuts.
+        let modifierKeyCodes: Set<Int64> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
+        guard !modifiers.isEmpty, !modifierKeyCodes.contains(keyCode) else { return }
+        let captured = GlobalHotkey(keyCode: keyCode, modifiers: modifiers)
+        title = hotkeyLabel(captured)
+        onCapture?(captured)
+    }
+}
+
+struct Config: Equatable {
     // Local TTS settings
     var localVoice:      String = "bf_lily"
     var localSpeed:      Double = 1.0
@@ -49,6 +138,11 @@ struct Config {
     var sttCleanup:      Bool   = true            // deterministic filler removal
     var sttAICleanup:    Bool   = false           // optional LLM cleanup pass
     var sttCleanupModel: String = "mlx-community/gemma-3-12b-it-qat-4bit"
+
+    // Global hotkeys.  Defaults preserve the original ⌥⇧/, ⌥⇧', and ⌥Space.
+    var readAloudHotkey = GlobalHotkey.readAloudDefault
+    var dictateHotkey   = GlobalHotkey.dictateDefault
+    var pauseHotkey     = GlobalHotkey.pauseDefault
 
     static func load() -> Config {
         var c = Config()
@@ -75,6 +169,9 @@ struct Config {
             case "STT_CLEANUP":          c.sttCleanup         = value == "on" || value == "true" || value == "1"
             case "STT_AI_CLEANUP":       c.sttAICleanup       = value == "on" || value == "true" || value == "1"
             case "STT_CLEANUP_MODEL":     c.sttCleanupModel    = value
+            case "READ_HOTKEY":          c.readAloudHotkey    = GlobalHotkey.parse(value) ?? c.readAloudHotkey
+            case "DICTATE_HOTKEY":       c.dictateHotkey      = GlobalHotkey.parse(value) ?? c.dictateHotkey
+            case "PAUSE_HOTKEY":         c.pauseHotkey        = GlobalHotkey.parse(value) ?? c.pauseHotkey
             default: break
             }
         }
@@ -93,6 +190,9 @@ struct Config {
             "STT_CLEANUP=\"\(sttCleanup ? "on" : "off")\"",
             "STT_AI_CLEANUP=\"\(sttAICleanup ? "on" : "off")\"",
             "STT_CLEANUP_MODEL=\"\(sttCleanupModel)\"",
+            "READ_HOTKEY=\"\(readAloudHotkey.keyCode):\(readAloudHotkey.modifiers.rawValue)\"",
+            "DICTATE_HOTKEY=\"\(dictateHotkey.keyCode):\(dictateHotkey.modifiers.rawValue)\"",
+            "PAUSE_HOTKEY=\"\(pauseHotkey.keyCode):\(pauseHotkey.modifiers.rawValue)\"",
         ]
         try? (lines.joined(separator: "\n") + "\n")
             .write(toFile: configPath, atomically: true, encoding: .utf8)
@@ -223,39 +323,32 @@ func unmuteOutput() {
     AudioObjectSetPropertyData(deviceID, &address, 0, nil, size, &muted)
 }
 
-// MARK: - Global hotkey ⌥⇧/ → speak.sh
+// MARK: - Global hotkeys
 //
-// Keycode 44 = forward slash on ANSI/ISO keyboards (US and most layouts).
-// Option+Shift must be set — no Control or Command.
+// The event tap asks AppDelegate for the current Config values on every event,
+// so changes made in the Hotkeys panel take effect without reinstalling the tap.
+// Defaults remain ⌥⇧/ (read aloud), ⌥⇧' (hold to dictate), and ⌥Space
+// (pause/resume).  Pause is only consumed while playback is active, preserving
+// ordinary non-breaking-space input whenever Quoth is idle.
 
-private let kHotkeyCode: Int64 = 44
-
-// Pause/resume hotkey: ⌥Space (keycode 49 = spacebar).  ⌥Space normally types a
-// non-breaking space, so we only *consume* it while audio is playing or paused
-// (see pauseHotkeyArmed) — nbsp still works normally whenever Quoth is idle.
-private let kPauseKeyCode: Int64 = 49
-
-// Dictation hotkey: hold ⌥⇧' (keycode 39 = apostrophe on ANSI).  keyDown starts
-// recording, keyUp stops and transcribes.  Tracked across the tap so releasing
-// the modifiers before the key still ends the recording.
-private let kDictateKeyCode: Int64 = 39
 private var dictateHotkeyHeld = false
+private var dictateHeldKeyCode: Int64?
 
 // Module-level tap reference so the C callback can re-enable it after a timeout.
 private var globalTap: CFMachPort?
 // Weak ref so the C callback can update the menu bar icon.
 private weak var appDelegateRef: AppDelegate?
 // True while playback is active (playing or paused).  Read locklessly by the
-// event-tap callback to decide whether to swallow ⌥Space; a benign race at the
-// exact start/stop instant only mis-handles a single keystroke.
+// event-tap callback to decide whether to swallow the pause hotkey; a benign
+// race at the exact start/stop instant only mis-handles a single keystroke.
 private var pauseHotkeyArmed = false
 
 // MARK: - Self-update constants
-private let updateRepo   = "DoughRing/quoth"
-private let updateAPIURL = "https://api.github.com/repos/DoughRing/quoth/releases/latest"
+private let updateRepo   = "DoughRing/Quoth"
+private let updateAPIURL = "https://api.github.com/repos/DoughRing/Quoth/releases/latest"
 // Stable per-release asset — release.sh uploads a version-agnostic quoth.dmg
 // alongside the versioned one, so /latest/download/quoth.dmg always resolves.
-private let updateDMGURL = "https://github.com/DoughRing/quoth/releases/latest/download/quoth.dmg"
+private let updateDMGURL = "https://github.com/DoughRing/Quoth/releases/latest/download/quoth.dmg"
 
 // Compare dotted numeric versions; true when `remote` is strictly newer than
 // `local`.  Non-numeric suffixes are ignored per component ("1.2.0-dev3" →
@@ -290,8 +383,8 @@ private let hotkeyCallback: CGEventTapCallBack = { _, type, event, _ in
     let code  = event.getIntegerValueField(.keyboardEventKeycode)
     let flags = event.flags.intersection([.maskAlternate, .maskShift, .maskControl, .maskCommand])
 
-    // ⌥⇧/ — speak the selection / stop (keyDown only).
-    if isDown, code == kHotkeyCode, flags == [.maskAlternate, .maskShift] {
+    // Read aloud / stop (keyDown only).
+    if isDown, appDelegateRef?.isReadAloudHotkey(keyCode: code, flags: flags) == true {
         // Fire on a background thread — never block the event tap.
         DispatchQueue.global(qos: .userInitiated).async {
             appDelegateRef?.handleHotkey()
@@ -299,31 +392,33 @@ private let hotkeyCallback: CGEventTapCallBack = { _, type, event, _ in
         return nil  // consume the keystroke
     }
 
-    // ⌥⇧' — hold to dictate.  keyDown with the chord starts; keyUp of the key
-    // stops (even if the modifiers were released first).
-    if code == kDictateKeyCode {
-        if isDown, flags == [.maskAlternate, .maskShift] {
-            dictateHotkeyHeld = true
-            // Ignore auto-repeat so holding the key doesn't restart recording.
-            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-                DispatchQueue.global(qos: .userInitiated).async {
-                    appDelegateRef?.handleDictateKeyDown()
-                }
-            }
-            return nil  // consume the keystroke
-        }
-        if !isDown, dictateHotkeyHeld {
-            dictateHotkeyHeld = false
+    // Hold to dictate.  keyDown with the configured chord starts; keyUp of the
+    // same physical key stops even if the modifiers were released first.  Keep
+    // the keycode as well as the Boolean so a config change cannot strand a hold.
+    if isDown, appDelegateRef?.isDictateHotkey(keyCode: code, flags: flags) == true {
+        dictateHotkeyHeld = true
+        dictateHeldKeyCode = code
+        // Ignore auto-repeat so holding the key doesn't restart recording.
+        if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
             DispatchQueue.global(qos: .userInitiated).async {
-                appDelegateRef?.handleDictateKeyUp()
+                appDelegateRef?.handleDictateKeyDown()
             }
-            return nil  // consume the key-up too
         }
+        return nil  // consume the keystroke
+    }
+    if !isDown, dictateHotkeyHeld, let heldCode = dictateHeldKeyCode, code == heldCode {
+        dictateHotkeyHeld = false
+        dictateHeldKeyCode = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            appDelegateRef?.handleDictateKeyUp()
+        }
+        return nil  // consume the key-up too
     }
 
-    // ⌥Space — pause/resume.  Only swallowed while playback is active so it
-    // still inserts a non-breaking space at all other times.
-    if isDown, code == kPauseKeyCode, flags == [.maskAlternate], pauseHotkeyArmed {
+    // Pause/resume.  Only swallowed while playback is active so the configured
+    // key still behaves normally at all other times.
+    if isDown, pauseHotkeyArmed,
+       appDelegateRef?.isPauseHotkey(keyCode: code, flags: flags) == true {
         // Ignore auto-repeat so holding the key doesn't rapidly flip pause state.
         if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
             DispatchQueue.global(qos: .userInitiated).async {
@@ -441,9 +536,7 @@ private let hotkeyCallback: CGEventTapCallBack = { _, type, event, _ in
     // Re-read config every time the menu opens so we pick up external edits.
     func menuWillOpen(_ menu: NSMenu) {
         let fresh = Config.load()
-        if fresh.localVoice != config.localVoice ||
-           fresh.localSpeed != config.localSpeed ||
-           fresh.sentencePause != config.sentencePause {
+        if fresh != config {
             config = fresh
             rebuildMenu()
             updateTTSDaemon()
@@ -540,7 +633,21 @@ private let hotkeyCallback: CGEventTapCallBack = { _, type, event, _ in
         return img
     }
 
-    // MARK: - Hotkey
+    // MARK: - Hotkeys
+
+    // The C event-tap callback uses these small accessors rather than reading
+    // Config directly, keeping all config access on the app delegate.
+    func isReadAloudHotkey(keyCode: Int64, flags: CGEventFlags) -> Bool {
+        config.readAloudHotkey.matches(keyCode: keyCode, flags: flags)
+    }
+
+    func isDictateHotkey(keyCode: Int64, flags: CGEventFlags) -> Bool {
+        config.dictateHotkey.matches(keyCode: keyCode, flags: flags)
+    }
+
+    func isPauseHotkey(keyCode: Int64, flags: CGEventFlags) -> Bool {
+        config.pauseHotkey.matches(keyCode: keyCode, flags: flags)
+    }
 
     func handleHotkey() {
         speakLock.lock()
@@ -566,7 +673,7 @@ private let hotkeyCallback: CGEventTapCallBack = { _, type, event, _ in
         }
     }
 
-    // Pause/resume the current reading (⌥Space).  Signals the play-queue process
+    // Pause/resume the current reading (the configured pause hotkey).  Signals the play-queue process
     // directly — it flips its AVAudioPlayer and we mirror the state locally.  A
     // no-op when nothing is playing or the queue player isn't in use (afplay
     // fallback, which can't pause cleanly).
@@ -976,9 +1083,11 @@ private let hotkeyCallback: CGEventTapCallBack = { _, type, event, _ in
         progressItem.isHidden = true
         menu.addItem(progressItem)
 
-        // Pause / Resume — ⌥Space toggles this too.  Enabled only while speaking.
+        // Pause / Resume — the configured hotkey toggles this too.  Enabled only
+        // while speaking.  Keep these items at the top level so their tags and
+        // live progress updates continue to work while the menu is open.
         let pauseToggle = NSMenuItem(
-            title:  "Pause  (⌥Space)",
+            title:  "Pause  (\(hotkeyLabel(config.pauseHotkey)))",
             action: #selector(togglePauseFromMenu),
             keyEquivalent: "")
         pauseToggle.target = self
@@ -986,7 +1095,7 @@ private let hotkeyCallback: CGEventTapCallBack = { _, type, event, _ in
         menu.addItem(pauseToggle)
 
         // Stop — cut off the current reading.  Enabled only while speaking
-        // (see validateMenuItem); ⌥⇧/ still toggles stop as well.
+        // (see validateMenuItem); the read-aloud hotkey still toggles stop too.
         let stopItem = NSMenuItem(
             title:  "Stop Speaking",
             action: #selector(stopSpeakingFromMenu),
@@ -995,27 +1104,29 @@ private let hotkeyCallback: CGEventTapCallBack = { _, type, event, _ in
         menu.addItem(stopItem)
         menu.addItem(.separator())
 
-        // ── Dictation ──
+        // ── Dictation: recording plus all STT settings in one submenu ──
         let dictateItem = NSMenuItem(
-            title:  "Dictate\u{2026}   (hold ⌥⇧')",
+            title:  "Dictate\u{2026}   (hold \(hotkeyLabel(config.dictateHotkey)))",
             action: #selector(openDictationPanel),
             keyEquivalent: "")
         dictateItem.target = self
-        menu.addItem(dictateItem)
-        menu.addItem(submenuItem("Dictation", items: buildDictationItems()))
+        var dictationItems = [dictateItem]
+        dictationItems.append(contentsOf: buildDictationItems())
+        menu.addItem(submenuItem("Dictation", items: dictationItems))
         menu.addItem(.separator())
 
-        // ── Local (Kokoro) ──
+        // ── Text to Speech: local voice controls, or the install action ──
+        var textToSpeechItems: [NSMenuItem] = []
         if isLocalInstalled {
             // The mixer sets any single voice (a slider at 100%) or a blend, so
             // it replaces the per-voice picker entirely for Kokoro.
-            menu.addItem(hintItem("Voice: \(localVoiceLabel())"))
+            textToSpeechItems.append(hintItem("Voice: \(localVoiceLabel())"))
             let mixItem = NSMenuItem(title: "Voice Mixer\u{2026}",
                                      action: #selector(openVoiceMixer), keyEquivalent: "")
             mixItem.target = self
-            menu.addItem(mixItem)
-            menu.addItem(submenuItem("Speed", items: buildLocalSpeedItems()))
-            menu.addItem(.separator())
+            textToSpeechItems.append(mixItem)
+            textToSpeechItems.append(submenuItem("Speech Speed", items: buildLocalSpeedItems()))
+            textToSpeechItems.append(.separator())
 
             // Sentence Pause — playback-level setting
             let pauseItem = NSMenuItem(
@@ -1023,17 +1134,24 @@ private let hotkeyCallback: CGEventTapCallBack = { _, type, event, _ in
                 action: #selector(editSentencePause),
                 keyEquivalent: "")
             pauseItem.target = self
-            menu.addItem(pauseItem)
-            menu.addItem(.separator())
+            textToSpeechItems.append(pauseItem)
         } else {
             let installItem = NSMenuItem(
                 title:  "Install Local TTS\u{2026}",
                 action: #selector(installLocalTTS),
                 keyEquivalent: "")
             installItem.target = self
-            menu.addItem(installItem)
-            menu.addItem(.separator())
+            textToSpeechItems.append(installItem)
         }
+        menu.addItem(submenuItem("Text to Speech", items: textToSpeechItems))
+        menu.addItem(.separator())
+
+        // Global shortcuts are app-wide, so keep their editor at the top level.
+        let hotkeysItem = NSMenuItem(title: "Hotkeys\u{2026}",
+                                     action: #selector(openHotkeys), keyEquivalent: "")
+        hotkeysItem.target = self
+        menu.addItem(hotkeysItem)
+        menu.addItem(.separator())
 
         // ── Updates ──
         menu.addItem(hintItem("Quoth \(currentVersion)"))
@@ -1055,7 +1173,7 @@ private let hotkeyCallback: CGEventTapCallBack = { _, type, event, _ in
 
         if !AXIsProcessTrusted() {
             let warn = NSMenuItem(
-                title:          "⚠️  Enable Accessibility for ⌥⇧/ & ⌥⇧'",
+                title:          "⚠️  Enable Accessibility for \(hotkeyLabel(config.readAloudHotkey)) & \(hotkeyLabel(config.dictateHotkey))",
                 action:         #selector(requestAccessibility),
                 keyEquivalent:  "")
             warn.target = self
@@ -1298,6 +1416,64 @@ private let hotkeyCallback: CGEventTapCallBack = { _, type, event, _ in
         scheduleRespeak()
     }
 
+    @objc private func openHotkeys() {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+
+        // The global tap is suspended while capturing.  Otherwise a newly
+        // pressed chord could trigger an existing action before the capture
+        // button sees it.  The tap is always restored when the alert closes.
+        if let tap = globalTap { CGEvent.tapEnable(tap: tap, enable: false) }
+        defer {
+            if let tap = globalTap { CGEvent.tapEnable(tap: tap, enable: true) }
+            NSApp.setActivationPolicy(.accessory)
+        }
+
+        var pendingRead = config.readAloudHotkey
+        var pendingDictate = config.dictateHotkey
+        var pendingPause = config.pauseHotkey
+
+        let alert = NSAlert()
+        alert.messageText = "Global Hotkeys"
+        alert.informativeText = "Select a shortcut button, then press a new key combination. At least one modifier is required."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 150))
+        func makeRow(_ title: String, y: CGFloat, initial: GlobalHotkey,
+                     onCapture: @escaping (GlobalHotkey) -> Void) -> HotkeyCaptureButton {
+            let label = NSTextField(labelWithString: title)
+            label.frame = NSRect(x: 0, y: y + 4, width: 112, height: 20)
+            accessory.addSubview(label)
+
+            let button = HotkeyCaptureButton(title: hotkeyLabel(initial), target: nil, action: nil)
+            button.frame = NSRect(x: 120, y: y, width: 220, height: 28)
+            button.bezelStyle = .rounded
+            button.target = button
+            button.action = #selector(HotkeyCaptureButton.captureClicked)
+            button.onCapture = onCapture
+            accessory.addSubview(button)
+            return button
+        }
+
+        let readButton = makeRow("Read Aloud", y: 108, initial: pendingRead) { pendingRead = $0 }
+        _ = makeRow("Hold to Dictate", y: 72, initial: pendingDictate) { pendingDictate = $0 }
+        _ = makeRow("Pause / Resume", y: 36, initial: pendingPause) { pendingPause = $0 }
+        alert.accessoryView = accessory
+        alert.window.initialFirstResponder = readButton
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        config.readAloudHotkey = pendingRead
+        config.dictateHotkey = pendingDictate
+        config.pauseHotkey = pendingPause
+        config.save()
+
+        // Do not let a key-up from a pre-save hold finish a newer recording.
+        dictateHotkeyHeld = false
+        dictateHeldKeyCode = nil
+        rebuildMenu()
+    }
+
     // MARK: Dictation actions
 
     @objc private func pickSTTModel(_ sender: NSMenuItem) {
@@ -1330,12 +1506,12 @@ private let hotkeyCallback: CGEventTapCallBack = { _, type, event, _ in
         showDictationPanel(startRecording: false)
     }
 
-    /// ⌥⇧' pressed — open the panel and start listening.
+    /// The dictation hotkey pressed — open the panel and start listening.
     func handleDictateKeyDown() {
         showDictationPanel(startRecording: true)
     }
 
-    /// ⌥⇧' released — stop listening and transcribe.
+    /// The dictation hotkey released — stop listening and transcribe.
     func handleDictateKeyUp() {
         DispatchQueue.main.async { [weak self] in
             self?.dictationController?.finishRecording()
@@ -1379,7 +1555,8 @@ private let hotkeyCallback: CGEventTapCallBack = { _, type, event, _ in
 
     private func updatePauseMenuItem() {
         guard let item = statusItem.menu?.item(withTag: 997) else { return }
-        item.title = isPaused ? "Resume  (⌥Space)" : "Pause  (⌥Space)"
+        let shortcut = hotkeyLabel(config.pauseHotkey)
+        item.title = isPaused ? "Resume  (\(shortcut))" : "Pause  (\(shortcut))"
     }
 
     // A tiny 10-cell text bar, e.g. "▰▰▰▰▱▱▱▱▱▱", to visualise the percentage.
@@ -2001,7 +2178,7 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
     private var textView: DictationTextView!
     private let recordButton = NSButton(title: "Record", target: nil, action: nil)
     private let cleanButton  = NSButton(title: "Clean Up", target: nil, action: nil)
-    private let copyButton   = NSButton(title: "Copy", target: nil, action: nil)
+    private let copyButton   = NSButton(title: "Copy & Close", target: nil, action: nil)
     private let pasteButton  = NSButton(title: "Paste", target: nil, action: nil)
     private let clearButton  = NSButton(title: "Clear", target: nil, action: nil)
 
@@ -2012,6 +2189,9 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
     private var isRecording = false
     private var awaitingFinal = false
     private var pendingAction: PendingAction = .none
+    // Text present when a recording starts.  It is kept as a base through live,
+    // final, and AI-cleaned rendering so none of those paths can erase it.
+    private var recordingBaseText = ""
     private var pasteGeneration = 0
     private var savedPasteboard: [NSPasteboardItem]?
     private var promise: PasteboardPromise?
@@ -2025,6 +2205,10 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
     private var serverPath: String {
         ((NSHomeDirectory() as NSString).appendingPathComponent(".local/bin") as NSString)
             .appendingPathComponent("stt_server.py")
+    }
+
+    private var dictateHotkeyLabel: String {
+        hotkeyLabel(configProvider().dictateHotkey)
     }
 
     init(configProvider: @escaping () -> Config) {
@@ -2055,7 +2239,7 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.autoresizingMask = [.width, .minYMargin]
-        statusLabel.stringValue = "Hold ⌥⇧' to talk, or press Record."
+        statusLabel.stringValue = "Hold \(dictateHotkeyLabel) to talk, or press Record."
         content.addSubview(statusLabel)
 
         let scroll = NSScrollView(frame: NSRect(x: 16, y: 50, width: w - 32, height: h - 88))
@@ -2105,7 +2289,7 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
         clearButton.action = #selector(clearPressed)
         content.addSubview(clearButton)
 
-        copyButton.frame = NSRect(x: w - 190, y: 12, width: 80, height: 28)
+        copyButton.frame = NSRect(x: w - 210, y: 12, width: 100, height: 28)
         copyButton.bezelStyle = .rounded
         copyButton.target = self
         copyButton.action = #selector(copyPressed)
@@ -2154,31 +2338,40 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
            front.bundleIdentifier != Bundle.main.bundleIdentifier {
             targetApp = front
         }
+        // Snapshot the copied or edited transcript before touching the text
+        // view.  Every later rendering path appends to this base; Clear is the
+        // explicit way to start with an empty transcript.
+        recordingBaseText = currentText()
         pendingAction = .none
         isRecording = true
         awaitingFinal = false
         textView.isEditable = false
-        textView.textStorage?.setAttributedString(NSAttributedString())
+        renderLive(stable: "", tentative: "")
         setStatus("Requesting microphone…")
         refreshButtons()
         DictationRecorder.requestPermission { [weak self] ok in
             guard let self = self else { return }
             guard ok else {
+                guard self.isRecording else { return }
                 self.isRecording = false
+                self.restoreRecordingBase()
                 self.setStatus("Microphone access is denied. Enable Quoth in System Settings → Privacy & Security → Microphone.")
                 self.refreshButtons()
                 return
             }
+            guard self.isRecording else { return }
             self.beginCapture()
         }
     }
 
     private func beginCapture() {
+        guard isRecording else { return }
         setStatus("Starting…")
         ensureConnected { [weak self] ok in
-            guard let self = self else { return }
+            guard let self = self, self.isRecording else { return }
             guard ok, let sock = self.socket else {
                 self.isRecording = false
+                self.restoreRecordingBase()
                 self.setStatus("Could not start the transcription daemon. Check ~/.local/share/quoth/stt.log.")
                 self.refreshButtons()
                 return
@@ -2199,10 +2392,11 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
             }
             guard self.recorder.start() else {
                 self.isRecording = false
+                self.restoreRecordingBase()
                 self.refreshButtons()
                 return
             }
-            self.setStatus("Listening… release ⌥⇧' to finish.")
+            self.setStatus("Listening… release \(self.dictateHotkeyLabel) to finish.")
             self.refreshButtons()
         }
     }
@@ -2220,21 +2414,26 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
             sock.send(["cmd": "stop"])
         } else {
             awaitingFinal = false
+            restoreRecordingBase()
             setStatus("Nothing recorded.")
             refreshButtons()
         }
     }
 
     private func cancelRecording() {
+        let wasActive = isRecording || awaitingFinal
         if isRecording {
             isRecording = false
             recorder.stop()
-            socket?.send(["cmd": "cancel"])
         }
+        // Cancel both an in-progress capture and a final pass that has already
+        // been requested.  Late daemon events are ignored by the state guards.
+        if wasActive { socket?.send(["cmd": "cancel"]) }
         awaitingFinal = false
         pendingAction = .none
-        textView.isEditable = true
-        textView.textStorage?.setAttributedString(NSAttributedString())
+        // Restore the exact pre-recording text, including any edits made before
+        // this recording, rather than leaving a live partial or an empty field.
+        restoreRecordingBase()
         setStatus("Cancelled.")
         refreshButtons()
     }
@@ -2295,11 +2494,13 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
         if isRecording {
             isRecording = false
             recorder.stop()
+            restoreRecordingBase()
             setStatus(message ?? "Transcription daemon disconnected.")
             refreshButtons()
         } else if awaitingFinal {
             awaitingFinal = false
             pendingAction = .none
+            restoreRecordingBase()
             setStatus(message ?? "Transcription daemon disconnected.")
             refreshButtons()
         }
@@ -2309,7 +2510,7 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
         let type = event["type"] as? String ?? ""
         switch type {
         case "ready":
-            if isRecording { setStatus("Listening… release ⌥⇧' to finish.") }
+            if isRecording { setStatus("Listening… release \(dictateHotkeyLabel) to finish.") }
 
         case "partial":
             guard isRecording else { return }
@@ -2337,23 +2538,31 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
             guard !isRecording, !awaitingFinal else { return }
             let text = event["text"] as? String ?? ""
             if pendingAction == .afterFinal || pendingAction == .manualClean {
+                let action = pendingAction
                 pendingAction = .none
-                setFinalText(text)
+                // AI cleanup after dictation cleans only the new utterance and
+                // appends it to the saved base.  Manual Clean Up cleans the
+                // complete visible transcript, so it replaces that whole text.
+                setFinalText(text, preserveBase: action == .afterFinal)
                 setStatusReady()
                 refreshButtons()
             }
 
         case "cancelled":
+            let wasActive = isRecording || awaitingFinal
             isRecording = false
             awaitingFinal = false
             pendingAction = .none
+            if wasActive { restoreRecordingBase() }
             setStatus("Cancelled.")
             refreshButtons()
 
         case "error":
+            let wasActive = isRecording || awaitingFinal
             isRecording = false
             awaitingFinal = false
             pendingAction = .none
+            if wasActive { restoreRecordingBase() }
             setStatus("Error: \(event["message"] as? String ?? "unknown")")
             refreshButtons()
 
@@ -2364,27 +2573,57 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
 
     // MARK: Text rendering
 
+    private func transcriptSeparator(base: String, addition: String) -> String {
+        guard !base.isEmpty, !addition.isEmpty,
+              let last = base.last, !last.isWhitespace else { return "" }
+        return " "
+    }
+
+    private func joinedTranscript(base: String, addition: String) -> String {
+        guard !base.isEmpty else { return addition }
+        guard !addition.isEmpty else { return base }
+        return base + transcriptSeparator(base: base, addition: addition) + addition
+    }
+
     private func renderLive(stable: String, tentative: String) {
         guard !textView.isEditable else { return }
         let font = NSFont.systemFont(ofSize: 14)
+        let labelAttrs: [NSAttributedString.Key: Any] = [
+            .font: font, .foregroundColor: NSColor.labelColor,
+        ]
+        let tentativeAttrs: [NSAttributedString.Key: Any] = [
+            .font: font, .foregroundColor: NSColor.secondaryLabelColor,
+        ]
+        let addition: String
+        if !stable.isEmpty && !tentative.isEmpty {
+            addition = stable + " " + tentative
+        } else {
+            addition = stable + tentative
+        }
+
         let out = NSMutableAttributedString()
+        // The base remains visible while the new utterance is being recognized.
+        // Tentative text keeps its secondary color, just as it did before.
+        if !recordingBaseText.isEmpty {
+            out.append(NSAttributedString(string: recordingBaseText, attributes: labelAttrs))
+            let separator = transcriptSeparator(base: recordingBaseText, addition: addition)
+            if !separator.isEmpty {
+                out.append(NSAttributedString(string: separator, attributes: labelAttrs))
+            }
+        }
         if !stable.isEmpty {
-            out.append(NSAttributedString(string: stable, attributes: [
-                .font: font, .foregroundColor: NSColor.labelColor,
-            ]))
+            out.append(NSAttributedString(string: stable, attributes: labelAttrs))
             if !tentative.isEmpty {
-                out.append(NSAttributedString(string: " ", attributes: [.font: font]))
+                out.append(NSAttributedString(string: " ", attributes: labelAttrs))
             }
         }
         if !tentative.isEmpty {
-            out.append(NSAttributedString(string: tentative, attributes: [
-                .font: font, .foregroundColor: NSColor.secondaryLabelColor,
-            ]))
+            out.append(NSAttributedString(string: tentative, attributes: tentativeAttrs))
         }
         textView.textStorage?.setAttributedString(out)
     }
 
-    private func setFinalText(_ text: String) {
+    private func setEditableTranscript(_ text: String) {
         textView.isEditable = true
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 14),
@@ -2393,6 +2632,19 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
         textView.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: attrs))
         textView.typingAttributes = attrs
         panel.makeFirstResponder(textView)
+    }
+
+    private func restoreRecordingBase() {
+        setEditableTranscript(recordingBaseText)
+        refreshButtons()
+    }
+
+    private func setFinalText(_ text: String, preserveBase: Bool = true) {
+        // Dictation finals and their AI-cleaned results append to the base.
+        // Manual cleanup passes preserveBase=false because its input was the
+        // complete visible transcript.
+        let output = preserveBase ? joinedTranscript(base: recordingBaseText, addition: text) : text
+        setEditableTranscript(output)
         refreshButtons()
     }
 
@@ -2449,15 +2701,19 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    @objc private func copyPressed() { copyOnly() }
+    @objc private func copyPressed() {
+        guard copyOnly() else { return }
+        panel.orderOut(nil)
+    }
 
     @objc private func pastePressed() { pasteNow() }
 
     @objc private func clearPressed() {
         pendingAction = .none
+        recordingBaseText = ""
         textView.isEditable = true
         textView.textStorage?.setAttributedString(NSAttributedString())
-        setStatus("Hold ⌥⇧' to talk, or press Record.")
+        setStatus("Hold \(dictateHotkeyLabel) to talk, or press Record.")
         refreshButtons()
     }
 
@@ -2469,14 +2725,23 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func copyOnly() {
+    @discardableResult
+    private func copyOnly() -> Bool {
         let text = currentText()
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        // Invalidate any outstanding paste promise before replacing the
+        // pasteboard.  Its delayed read/timeout callbacks will then be no-ops,
+        // and the copied transcript remains the clipboard's plain-string value.
         pasteGeneration += 1
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
+        // Release our provider reference only after the old pasteboard item has
+        // been replaced; delayed callbacks are already invalidated above.
+        promise = nil
+        savedPasteboard = nil
         setStatus("Copied to clipboard.")
+        return true
     }
 
     // MARK: Paste delivery
@@ -2564,11 +2829,9 @@ final class DictationPanelController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        if isRecording {
-            isRecording = false
-            recorder.stop()
-            socket?.send(["cmd": "cancel"])
-        }
+        // Closing the panel is also a cancellation path: restore the saved base
+        // instead of leaving a partial transcript or an empty text view behind.
+        if isRecording || awaitingFinal { cancelRecording() }
         awaitingFinal = false
         pendingAction = .none
     }

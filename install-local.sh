@@ -79,7 +79,7 @@ download_python() {
 
     echo "Downloading standalone Python 3.12…" >&2
     local tmp_tar
-    tmp_tar=$(mktemp /tmp/quoth-python-XXXXXX)
+    tmp_tar=$(mktemp "${TMPDIR:-/tmp}/quoth-python-XXXXXX")
 
     if ! curl -fSL --progress-bar -o "$tmp_tar" "$STANDALONE_URL"; then
         rm -f "$tmp_tar"
@@ -232,13 +232,23 @@ if [ "$VENV_DIR" = "$HOME/.local/share/quoth/venv" ]; then
         _TMPCONF=$(mktemp)
         while IFS= read -r line; do
             case "$line" in
-                TTS_BACKEND=*|TTS_BACKENDS_INSTALLED=*|VOICE_ID=*|MODEL_ID=*|STABILITY=*|SIMILARITY_BOOST=*|STYLE=*|USE_SPEAKER_BOOST=*|SPEED=*|LLM_CLEANUP=*|LLM_BACKEND=*|LLM_MODEL=*|OLLAMA_HOST=*|OLLAMA_MODEL=*)
+                TTS_BACKEND=*|TTS_BACKENDS_INSTALLED=*|VOICE_ID=*|MODEL_ID=*|STABILITY=*|SIMILARITY_BOOST=*|STYLE=*|USE_SPEAKER_BOOST=*|SPEED=*|LLM_*=*|OLLAMA_*=*)
                     ;;
                 *)
                     printf '%s\n' "$line"
                     ;;
             esac
         done < "$_CONFIG" > "$_TMPCONF"
+        # Backfill settings introduced by the Rust app without overwriting
+        # values the user has already customized.
+        grep -q '^READ_HOTKEY=' "$_TMPCONF" || printf 'READ_HOTKEY="44:655360"\n' >> "$_TMPCONF"
+        grep -q '^PAUSE_HOTKEY=' "$_TMPCONF" || printf 'PAUSE_HOTKEY="49:524288"\n' >> "$_TMPCONF"
+        grep -q '^DICTATE_HOTKEY=' "$_TMPCONF" || printf 'DICTATE_HOTKEY="39:655360"\n' >> "$_TMPCONF"
+        grep -q '^TTS_PROVIDER=' "$_TMPCONF" || printf 'TTS_PROVIDER="kokoro"\n' >> "$_TMPCONF"
+        grep -q '^TTS_LANGUAGE=' "$_TMPCONF" || printf 'TTS_LANGUAGE="en"\n' >> "$_TMPCONF"
+        grep -q '^TTS_API_ENDPOINT=' "$_TMPCONF" || printf 'TTS_API_ENDPOINT="http://127.0.0.1:8080/v1/audio/speech"\n' >> "$_TMPCONF"
+        grep -q '^TTS_API_MODEL=' "$_TMPCONF" || printf 'TTS_API_MODEL="default"\n' >> "$_TMPCONF"
+        grep -q '^TTS_API_KEY_ENV=' "$_TMPCONF" || printf 'TTS_API_KEY_ENV="QUOTH_TTS_API_KEY"\n' >> "$_TMPCONF"
         mv "$_TMPCONF" "$_CONFIG"
     else
         # Create local-only config
@@ -251,6 +261,14 @@ STT_LANGUAGE="en"
 STT_CLEANUP="on"
 STT_AI_CLEANUP="off"
 STT_CLEANUP_MODEL="mlx-community/gemma-3-12b-it-qat-4bit"
+READ_HOTKEY="44:655360"
+PAUSE_HOTKEY="49:524288"
+DICTATE_HOTKEY="39:655360"
+TTS_PROVIDER="kokoro"
+TTS_LANGUAGE="en"
+TTS_API_ENDPOINT="http://127.0.0.1:8080/v1/audio/speech"
+TTS_API_MODEL="default"
+TTS_API_KEY_ENV="QUOTH_TTS_API_KEY"
 EOF
     fi
 

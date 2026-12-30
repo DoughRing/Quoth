@@ -22,7 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-result=$(osascript -e 'button returned of (display dialog "This will completely remove Quoth:\n\n  • Stop and remove the menu bar app\n  • Remove Accessibility permission\n  • Remove the speak script\n  • Remove the Services workflow\n  • Remove settings and config\n  • Remove the local TTS environment\n  • Remove the login item (if set)" with title "Quoth" buttons {"Cancel", "Uninstall"} default button "Cancel" with icon caution)' 2>/dev/null || true)
+result=$(osascript -e 'button returned of (display dialog "This will completely remove Quoth:\n\n  • Stop and remove the menu bar app\n  • Remove Accessibility permission\n  • Remove the helper scripts\n  • Remove the Services workflow\n  • Remove settings and config\n  • Remove the local TTS environment\n  • Remove the login item (if set)" with title "Quoth" buttons {"Cancel", "Uninstall"} default button "Cancel" with icon caution)' 2>/dev/null || true)
 [ "$result" = "Uninstall" ] || exit 0
 
 printf '\033[2J\033[H'
@@ -34,6 +34,7 @@ step() { printf '  \033[32m✓\033[0m  %s\n' "$1"; }
 
 # ── Quit the menu bar app ─────────────────────────────────────────
 pkill -x "Quoth" 2>/dev/null || true
+pkill -x "quoth" 2>/dev/null || true  # lowercase Tauri product-name variant
 pkill -x "QuothSettings" 2>/dev/null || true  # legacy binary name
 sleep 0.5
 step "Menu bar app stopped"
@@ -57,6 +58,7 @@ rm -f "$HOME/.local/bin/normalize.py"
 rm -f "$HOME/.local/bin/install-local.sh"
 rm -f "$HOME/.local/bin/uninstall.command"
 rm -f "$HOME/.local/bin/quoth-audio"
+rm -f "$HOME/.local/bin/.bundle-version"
 step "Scripts removed"
 
 # ── Remove the Services workflow ──────────────────────────────────

@@ -185,11 +185,78 @@ _trace() {
         "$(/usr/bin/perl -MTime::HiRes=time -e 'printf "%.3f", time')" >&2
 }
 
+# ── JSON encoding (pure bash — no fork) ──────────────────────────
+json_encode() {
+    local s="$1" i octal char escaped
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    # Bash strings cannot contain NUL.  Escape every other JSON C0 control
+    # character, using the short escapes where JSON defines them.
+    for ((i = 1; i < 32; i++)); do
+        printf -v octal '%03o' "$i"
+        printf -v char '%b' "\\$octal"
+        case "$i" in
+            8) escaped='\b' ;;
+            9) escaped='\t' ;;
+            10) escaped='\n' ;;
+            12) escaped='\f' ;;
+            13) escaped='\r' ;;
+            *) printf -v escaped '\\u%04x' "$i" ;;
+        esac
+        s="${s//$char/$escaped}"
+    done
+    printf '"%s"' "$s"
+}
+
+# Decode the JSON strings used by the sentence transport.  The transport uses
+# ensure_ascii=False, so non-ASCII text stays literal and only C0 controls need
+# \u escapes.  Bash 3.2 has no \u printf escape; convert those low bytes via
+# octal instead.  The result is returned in JSON_DECODED so trailing newlines
+# are not lost through command substitution.
+json_decode() {
+    local encoded="$1" decoded="" char escape hex octal
+    encoded="${encoded#\"}"
+    encoded="${encoded%\"}"
+    while [ -n "$encoded" ]; do
+        char="${encoded:0:1}"
+        encoded="${encoded:1}"
+        if [ "$char" != "\\" ]; then
+            decoded+="$char"
+            continue
+        fi
+        [ -n "$encoded" ] || break
+        escape="${encoded:0:1}"
+        encoded="${encoded:1}"
+        case "$escape" in
+            '"') decoded+='"' ;;
+            \\) decoded+='\' ;;
+            /) decoded+='/' ;;
+            b) decoded+=$'\b' ;;
+            f) decoded+=$'\f' ;;
+            n) decoded+=$'\n' ;;
+            r) decoded+=$'\r' ;;
+            t) decoded+=$'\t' ;;
+            u)
+                hex="${encoded:0:4}"
+                encoded="${encoded:4}"
+                printf -v octal '%03o' "$((16#${hex:2:2}))"
+                printf -v char '%b' "\\$octal"
+                decoded+="$char"
+                ;;
+            *) decoded+="\\$escape" ;;
+        esac
+    done
+    JSON_DECODED="$decoded"
+}
+
 # ── Sentence splitter ────────────────────────────────────────────
 # Split text into sentences for streaming playback.
 split_sentences() {
+    # ASCII RS marks a JSON payload only when the sentence contains a control
+    # character.  Ordinary records retain the legacy offset/length/text format;
+    # encoded records cannot be mistaken for additional newline-delimited rows.
     [ -x "$VENV_PYTHON" ] && "$VENV_PYTHON" -c "
-import re, sys
+import json, re, sys
 text = sys.stdin.read().rstrip('\n')
 try:
     import pysbd
@@ -210,9 +277,12 @@ for p in parts:
     idx = text.find(p, pos)
     if idx == -1:
         idx = pos
-    print(f'{idx}\t{len(p)}\t{p}')
+    transport = p
+    if any(ord(c) < 32 for c in p):
+        transport = '\x1e' + json.dumps(p, ensure_ascii=False)
+    print(f'{idx}\t{len(p)}\t{transport}')
     pos = idx + len(p)
-" <<< "$1" 2>/dev/null || printf '0\t%d\t%s\n' "${#1}" "$1"
+" <<< "$1" 2>/dev/null || printf '0\t%d\t\036%s\n' "${#1}" "$(json_encode "$1")"
 }
 
 # ── Local TTS helper ────────────────────────────────────────────
@@ -323,7 +393,7 @@ run_local_tts() {
     # Sets caller's `audio_file` on success via dynamic scoping.
     _daemon_request_bg() {
         local _req_out
-        _req_out=$(mktemp "${TMPDIR:-/tmp/}quoth_req_XXXXXXXXXX") || return 1
+        _req_out=$(mktemp "${TMPDIR:-/tmp}/quoth_req_XXXXXXXXXX") || return 1
         _SOCK="$TTS_SOCK" _VOICE="${LOCAL_VOICE:-bf_lily}" \
             _SPEED="$LOCAL_SPEED" _LANG="${LOCAL_VOICE:0:1}" \
             tts_daemon_request > "$_req_out" 2>> "$LOG_FILE" &
@@ -362,7 +432,7 @@ run_local_tts() {
     # the daemon: the SineGen crash fix and Voice Mixer blend support.  Raw
     # mlx-audio would run unpatched and could drop sentences in silence.
     echo "daemon unavailable, falling back to one-shot invocation" >> "$LOG_FILE" 2>/dev/null
-    TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp/}quoth_tts_XXXXXXXXXX")
+    TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/quoth_tts_XXXXXXXXXX")
     TMP_FILE="$TMP_DIR/quoth.wav"
     printf '%s' "$TEXT" | "$PY" "$SCRIPT_DIR/tts_server.py" --oneshot \
         --voice "${LOCAL_VOICE:-bf_lily}" \
@@ -410,17 +480,6 @@ wait_audio() {
     fi
 }
 
-# ── JSON encoding (pure bash — no fork) ──────────────────────────
-json_encode() {
-    local s="$1"
-    s="${s//\\/\\\\}"
-    s="${s//\"/\\\"}"
-    s="${s//$'\n'/\\n}"
-    s="${s//$'\r'/\\r}"
-    s="${s//$'\t'/\\t}"
-    printf '"%s"' "$s"
-}
-
 # ── WAV duration from file size (no afinfo/bc fork) ──────────────
 # Kokoro outputs 24kHz mono 16-bit WAV: bytes_per_sec = 48000.
 wav_duration() {
@@ -464,6 +523,12 @@ _PAUSE_MS=$(/usr/bin/perl -e "printf '%d', $SENTENCE_PAUSE / $_EFF_SPEED")
 _SAVED_TEXT="$TEXT"
 _FIRST=true
 while IFS=$'\t' read -r _OFFSET _SENT_LEN _SENTENCE; do
+    case "$_SENTENCE" in
+        $'\036'*)
+            json_decode "${_SENTENCE:1}"
+            _SENTENCE="$JSON_DECODED"
+            ;;
+    esac
     [ -z "$_SENTENCE" ] && continue
     TEXT="$_SENTENCE"
     _trace "gen_start"

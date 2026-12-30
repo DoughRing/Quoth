@@ -1,7 +1,12 @@
-# Quoth -- Design Principles
+# Quoth — Design Principles
 
 This document defines the working principles that govern the implementation.
 Every change must be consistent with these rules.
+
+The current application is **Rust/Tauri**. The Swift/AppKit and Bash
+implementation is legacy: those files may remain for migration, tests, or
+standalone-helper compatibility, but they are not the current application
+architecture.
 
 
 ## Architecture
@@ -10,289 +15,212 @@ Quoth has these components:
 
 | Component | Language | Role |
 |---|---|---|
-| `speak.sh` | Bash | TTS orchestrator. Reads text, splits into sentences, generates audio, plays it. |
-| `Quoth.swift` | Swift/AppKit | Menu bar app. Global hotkeys (read aloud, pause, dictation), dictation panel, settings UI, config file, respeak. |
-| `tts_server.py` | Python | Persistent Kokoro daemon. Keeps the model in memory for instant response. |
-| `stt_server.py` | Python | Persistent dictation daemon. Streams live partials and a final batch pass from mlx-audio STT models over a Unix socket. |
-| `stt_clean.py` | Python | Deterministic dictation filler cleanup plus the optional dictation LLM prompt (mlx-lm) and faithfulness guard. |
-| `normalize.py` | Python | Text normalizer: PDF/LaTeX/Markdown front-ends and shared back-end. |
-| `install.command` / `install-local.sh` | Bash | Interactive installer and local TTS/dictation environment installer. Dialogs, CLT auto-update, app compile. |
-| `quoth-audio.swift` | Swift | CoreAudio CLI. Sub-millisecond mute check and unmute for standalone use. |
+| Rust/Tauri application and backend | Rust | Menu-bar application, native OS integration, global hotkeys, playback and dictation state, provider selection/registry, process lifecycle, configuration, and backend IPC. |
+| Tauri frontend / UI layer | Tauri frontend | Menu-bar UI, dictation panel, settings and hotkey editor, and error/update dialogs. It communicates with the Rust backend through commands and events. |
+| TTS provider interface and registry | Rust | Common synthesis boundary for the default Kokoro provider, other local models, and HTTP API providers. Provider-specific types stay behind this interface. |
+| Rust preprocessing pipeline | Rust | Provider-independent compatibility cleanup followed by native `zyphra-textnorm` 0.4.3 spoken-form normalization before synthesis. |
+| Python MLX runtime | Python | Persistent local inference daemons: `tts_server.py` for the default Kokoro provider and `stt_server.py` for dictation. |
+| Python compatibility text processing | Python | Optional `normalize.py` adapter for existing PDF/LaTeX/Markdown cleanup, plus `stt_clean.py` for deterministic dictation cleanup and the optional dictation LLM guard. |
+| Legacy Swift/Bash files | Swift/Bash | Migration, reference, and compatibility helpers only; not the current app or its primary orchestration layer. |
 
-TTS data flows one way: **Swift -> speak.sh -> tts_server.py**.
-The Swift app checks mute state via CoreAudio in-process (microseconds), then
-launches speak.sh as a subprocess with `QUOTH_MUTE_CHECKED=1`. speak.sh
-connects to the daemon over a Unix socket. There is no reverse communication
-except through shared files (TEXT_FILE, STATUS_FILE, config).
+The Rust backend owns application state and native resources. The frontend does
+not own model processes, global event taps, audio playback, provider credentials,
+or the canonical configuration. Python is a runtime boundary for MLX inference
+and compatibility text processing, not a second user-interface application.
+Native Rust preprocessing is part of the backend, not a provider-specific stage.
 
-Dictation is a deliberate exception: the Swift app opens a **bidirectional
-Unix-socket session** to `stt_server.py` (start -> audio chunks -> partial
-events -> stop -> final) so live partials can be pushed back to the panel
-while recording. This is the only reverse-communication path in the app.
-
-
-## TTS engine (local-only)
-
-Quoth is local-only: Kokoro via mlx-audio on Apple Silicon.
-
-- No cloud service, no credentials, no usage metering, no engine selector.
-- Requires macOS 13+ and Apple Silicon (M1 or later).
-- If the local TTS environment is missing, the menu offers **Install Local TTS…**
-  (`install-local.sh` creates the shared Python venv with `mlx-audio` and
-  `mlx-lm`; `mlx-lm` serves Dictation AI Cleanup only). There is no
-  `TTS_BACKEND` or `TTS_BACKENDS_INSTALLED` setting.
-
-
-## Configuration priority
-
-    environment variable > config file > hardcoded default
-
-speak.sh saves env vars before sourcing the config to implement this:
-```
-_ENV_X="${X:-}"
-source "$_CONFIG"
-X="${_ENV_X:-${X:-default}}"
-```
-
-Swift writes the config file. speak.sh reads it. Both parse the same format:
-`KEY="value"` lines, comments starting with `#`.
-
-
-## Sentence-by-sentence pipeline
-
-Text is split into sentences before generation. This is fundamental to how the
-app works:
-
-1. **Fast first audio:** Kokoro phonemization is slow on long text.
-   Splitting lets the first sentence play while later ones generate.
-
-2. **Clean interruption:** Interrupting stops further generation. Only played
-   sentences (plus the one lookahead) are ever generated.
-
-### Split implementation
-
-`split_sentences()` uses pySBD (rule-based sentence boundary disambiguation) when
-available in the venv, falling back to a regex:
-
-1. **pySBD** (venv path): handles abbreviations (`Dr.`, `Mr.`), initials (`J. K.`),
-   and all common edge cases correctly.
-2. **Regex fallback**: `(?<=[.!?])\s+` with abbreviation protection. Does NOT split
-   on colons or semicolons (they are not sentence enders).
-3. **Bash fallback** (Python unavailable): whole text as single chunk.
-
-### Split format
-
-`split_sentences()` outputs one line per sentence:
-```
-offset<TAB>length<TAB>sentence text
-```
-
-- `offset` = character position in the original text (from `text.find(p, pos)`)
-- `length` = `len(sentence)` (Python code points)
-- Fallback (Python unavailable): `0<TAB>${#1}<TAB>$1` (whole text, single chunk)
-
-### Pipeline overlap
-
-The pipeline pre-generates the next sentence while the current one plays:
+TTS is provider-neutral. **Kokoro remains the default local provider**, backed
+by the existing Python MLX runtime. Other local models and HTTP API providers
+implement the same provider interface as adapters, so adding one does not change
+preprocessing, the UI, dictation, or playback. The data flow is:
 
 ```
-gen(1)  play(1)  gen(2)  wait(1)  play(2)  gen(3)  wait(2)  play(3)  wait(3)
-        ^^^^^^^^^^^^^^^^                    ^^^^^^^^^^^^^^^^
-        overlap: gen(2) runs during play(1)
+Tauri frontend -> Rust backend -> preprocessing pipeline -> TTS provider registry -> selected provider
+                                                                                                      |
+                                                                                                      +-> Kokoro/local adapter -> tts_server.py (default)
+                                                                                                      +-> HTTP API adapter -> HTTP(S) endpoint
 ```
 
-- `play_audio` starts afplay in the background (non-blocking).
-- `wait_audio` blocks until the current afplay finishes.
-- The loop calls `wait_audio` before `play_audio` to ensure sequential playback.
-- After the loop, a final `wait_audio` waits for the last sentence.
+The Rust backend owns cancellation, playback state, credentials, and any status
+IPC. Legacy `TEXT_FILE`/`STATUS_FILE` interchange may remain when the shell
+helpers are used, but it is not a reason to make Swift or Bash the current
+architecture.
 
-### Interruption invariant
-
-On SIGTERM, at most `played + 1` generations have occurred (the one lookahead).
-The remaining sentences are never sent to Kokoro.
-
-
-## Signal handling
-
-speak.sh uses three separate traps. This is mandatory for bash 3.2 correctness:
-
-```bash
-trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
-```
-
-**Why separate traps:** Without `exit` in the INT/TERM handlers, bash runs the
-trap handler but then resumes execution after the interrupted command. The script
-keeps running instead of dying. `trap cleanup EXIT INT TERM` (combined form) has
-this exact bug.
-
-**Why cleanup is idempotent:** The EXIT trap always fires (including after INT/TERM
-handlers call `exit`), so cleanup may run twice. All operations are safe to repeat:
-kill on dead PIDs, rm on missing files.
-
-### Interruptible waits
-
-bash 3.2 defers signals during foreground command substitution (`$()`). To make
-`wait` interruptible by SIGTERM:
-
-- Daemon requests run in the background with `&`, then `wait $PID`.
-- One-shot Kokoro fallback (`tts_server.py --oneshot`) runs in the background
-  with `&`, then `wait $PID`.
-
-When SIGTERM arrives during `wait`, bash immediately runs the trap handler
-(which calls `exit`), and the EXIT trap cleans up child processes.
+Dictation is a deliberate bidirectional exception. The Rust backend opens a
+session with `stt_server.py` (start -> audio chunks -> partial events -> stop ->
+final), allowing live partials to reach the panel while recording. TTS remains
+a one-way generation request from the backend's perspective.
 
 
-## PID file toggle
+## Provider-neutral TTS and MLX boundary
 
-speak.sh uses a PID file (`quoth_tts.pid`) for toggle behavior:
+Quoth's default TTS path is local-only: Kokoro via mlx-audio on Apple Silicon.
+Dictation remains local-only through mlx-audio STT models, and the optional
+Dictation AI Cleanup pass uses a local LLM through `mlx-lm`.
 
-1. On start: check if PID file exists and process is alive.
-2. If alive: **kill children first** (`pkill -P`), then kill parent, wait up to
-   0.5s, force-kill if stuck, remove PID file, exit 0.
-3. If stale: remove PID file, continue as new instance.
-4. Write own PID to file.
+TTS has four separate stages. Each stage has a provider-neutral boundary:
 
-**Children first:** bash 3.2 defers SIGTERM while a foreground child runs.
-Killing children (afplay, curl, python3) first lets bash process the signal.
+| Stage | Owner | Contract |
+|---|---|---|
+| Text preprocessing | Rust preprocessing pipeline; optional `normalize.py` compatibility adapter | Run compatibility cleanup first, then native `zyphra-textnorm` 0.4.3 spoken-form normalization. The result is independent of the selected provider. |
+| Synthesis | Provider registry and adapters | Accept preprocessed text and return audio/audio stream through the common provider interface. Kokoro is the default; local-model and HTTP API adapters are optional. |
+| Credentials | Rust backend + secure storage/provider config | Resolve optional HTTP API credentials separately from synthesis. The default Kokoro path requires no API credential. |
+| Playback | Rust/native audio layer | Play the returned audio without depending on the provider's transport, model, or credential type. |
 
-**Conditional PID file removal:** Both toggle and cleanup only remove the PID file
-if it still contains their own PID. This prevents a race where a new instance
-writes its PID while the old one is dying.
+### Preprocessing order and compatibility boundary
 
+The confirmed native spoken-form stage is **`zyphra-textnorm` 0.4.3**, used as a
+Rust dependency with default features disabled and the `lang-en` and `prepass`
+features. It implements the `PreprocessStage` boundary and receives the language
+explicitly; it does not know which TTS provider will synthesize the result.
 
-## Respeak (live settings preview)
+The provider-neutral order is fixed:
 
-When the user changes voice or speed while audio is playing, the app
-respeaks from roughly the current position.
+1. **Compatibility cleanup (optional):** when available, the Rust
+   `PythonNormalizer` adapter invokes `normalize.py` through its existing
+   stdin/stdout interface. This preserves source-specific PDF/LaTeX/Markdown
+   cleanup for legacy consumers. If the helper is absent or fails, the original
+   text continues.
+2. **Native spoken-form normalization:** `zyphra-textnorm` 0.4.3 processes the
+   last successfully cleaned text. Its prepass handles common Markdown and
+   mathematical notation before its language grammar runs.
+3. **Provider synthesis:** the resulting text enters the same provider registry
+   regardless of provider. Credentials and playback remain downstream.
 
-### Data flow
+If `zyphra-textnorm` does not support the language or fails, the last
+successfully cleaned text is passed downstream rather than losing the utterance.
+`normalize.py` is therefore a compatibility boundary, not a mandatory Python
+startup dependency or a second provider abstraction. `stt_clean.py` remains
+dictation-specific and is not inserted into this TTS ordering.
 
-1. speak.sh writes `TEXT_FILE` with the full original text.
-2. `play_audio` writes `STATUS_FILE` with four lines:
-   ```
-   epoch_seconds      (fractional, cached at startup then derived with bash SECONDS)
-   audio_duration
-   char_offset        (sentence start in original text)
-   sentence_length    (character count of current sentence)
-   ```
-3. Swift reads both files to compute the resume position:
-   ```
-   ratio = elapsed / duration
-   approxCharPos = charOffset + sentenceLen * ratio
-   ```
-4. Swift finds the nearest sentence boundary at or after `approxCharPos`.
-5. Swift kills the current speak.sh, passes remaining text to a new one.
+The Rust application requires **Rust 1.88 or newer** (`rust-version = "1.88"`);
+`zyphra-textnorm` 0.4.3 has the same minimum toolchain requirement. Builds with
+an older Rust toolchain are unsupported.
 
-### Fallback
+`zyphra-textnorm` 0.4.3 is licensed **MIT AND Apache-2.0 AND Unicode-3.0**.
+Quoth's Unlicense does not replace its third-party notices. Source and public
+release distributions must retain the upstream `LICENSE`, `NOTICE`, and
+`licenses/` texts, including the Zyphra, NVIDIA NeMo, sacremoses, and Unicode
+CLDR attributions.
 
-When `STATUS_FILE` has fewer than 4 lines (fallback paths that call `play_audio`
-without offset args), Swift falls back to `text.count * ratio`. The `${1:-0}`
-defaults in `play_audio` write `0` for offset and length; Swift's `sentenceLen > 0`
-guard catches this and uses the old formula.
+- Requires macOS 13+ and Apple Silicon (M1 or later) for the default local MLX
+  path.
+- If the local TTS environment is missing, **Text to Speech → Install Local
+  TTS…** offers the installer. The installer creates the shared Python venv
+  with `mlx-audio` and `mlx-lm`; `mlx-lm` serves Dictation AI Cleanup only.
+  Legacy `TTS_BACKEND` and `TTS_BACKENDS_INSTALLED` keys may remain as unknown
+  compatibility keys, but do not select a provider.
+- The default local path makes no cloud request after its one-time model
+  download and needs no API credential. An explicitly selected HTTP provider
+  may require network access and securely stored credentials; its text or audio
+  may leave the Mac.
+- Model downloads and release/update checks may use the network. Default local
+  speech generation, transcription, and text processing remain on-device;
+  optional HTTP synthesis is the explicit exception.
 
-### Debounce
-
-`scheduleRespeak()` uses a 0.5s timer. Rapid setting changes (e.g., clicking through
-speed options) only trigger one respeak.
-
-
-## isSpeakingFlag state machine
-
-The Swift app tracks whether audio is playing via `isSpeakingFlag` and a generation
-counter (`speakGeneration`). All writes to both are guarded by `speakLock`.
-
-### States and transitions
-
-```
-IDLE --> SPEAKING:    runSpeak() sets flag=true, increments generation
-SPEAKING --> IDLE:    task completion (if generation matches saved value)
-SPEAKING --> IDLE:    stopSpeaking() (explicit clear, any generation)
-SPEAKING --> SPEAKING: respeak() kills old, starts new (generation increments twice)
-```
-
-### Generation counter prevents stale completions
-
-1. `runSpeak()` saves `gen=N`, sets `flag=true`.
-2. `killCurrentProcess()` sets `gen=N+1`.
-3. Old task completes, sees `gen != N`, does NOT clear flag.
-4. New `runSpeak()` saves `gen=N+2`, flag stays `true` (correct).
-
-Without the generation counter, step 3 would clear the flag, leaving IDLE during
-step 4 -- a race where a second hotkey press could start overlapping audio.
-
-### Invariant
-
-`isSpeakingFlag` is true if and only if there exists a running speak.sh process
-that was started by the current generation.
+The Rust backend starts, stops, and monitors Python helpers using the shared
+venv and communicates with HTTP providers over HTTP(S). It must not require
+Python to render the UI, handle hotkeys, or manage the menu bar.
 
 
-## TTS daemon (tts_server.py)
+## User-facing contract
 
-A persistent Python process that keeps the Kokoro model loaded in GPU memory.
+### Menu structure
 
-### Lifecycle
+The menu bar has top-level **Dictation** and **Text to Speech** submenus. The
+following entries are part of the user-facing contract:
 
-- **On-demand mode** (default): speak.sh starts the daemon, which auto-shuts down
-  after 5 minutes idle.
-- **Managed mode** (`--managed`): the Swift app starts the daemon, which shuts down
-  when its parent dies (orphan detection via `os.getppid()`).
+- **Dictation**
+  - **Dictate…** opens the dictation panel.
+  - **Model** selects the local STT model.
+  - **Language** selects the dictation language hint.
+  - **Filler Cleanup** controls deterministic cleanup.
+  - **Dictation AI Cleanup** controls the optional local-LLM post-pass.
+- **Text to Speech**
+  - **Provider** selects a registered TTS provider. **Kokoro (local, default)**
+    remains the initial/default choice; optional local and HTTP API providers
+    are available when configured.
+  - **Voice Mixer…** configures the local Kokoro voice mix.
+  - **Speech Speed** selects playback speed.
+  - **Sentence Pause…** configures the pause between sentences.
+  - **Install Local TTS…** appears when the local environment is missing.
+- **Hotkeys…** opens the customizable global-hotkey settings.
 
-### Single-instance guarantee
+Update, permission, and quit items may also be present, but must not replace or
+obscure the two primary submenus.
 
-Uses `fcntl.flock` on a lock file. If a second daemon starts, it sees the lock,
-exits 0, and the caller waits for the existing daemon's socket.
+### Speech Speed
 
-### Thread safety
+**Speech Speed** is a Text to Speech setting with a supported range of **0.5×
+to 2.0×** and a default of **1.0×**. It is persisted as `LOCAL_SPEED`.
 
-- `generation_lock` (threading.Lock) serializes audio generation.
-- Each client runs in a daemon thread.
-- A new request that arrives while a generation is in progress will block on the lock
-  until the previous generation finishes or is cancelled.
+Settings take effect without reinstalling the app. Changing voice or speed
+while audio is playing respeaks from approximately the current position rather
+than restarting the entire text. Rapid changes are debounced so that clicking
+through speed options produces one respeak.
 
-### Cancellation
+**Sentence Pause** is persisted as `SENTENCE_PAUSE`, defaults to 400 ms at 1×
+speed, and scales inversely with speed. For example, a 400 ms pause at 2× speed
+becomes 200 ms. Numeric values are validated and invalid values fall back to
+the default.
 
-When speak.sh is killed (toggle), its socket connection drops. The daemon detects
-this via `select()` on the client socket between generation segments and raises
-`CancelledError`, which aborts generation and cleans up temp files.
+### Customizable hotkeys
 
-### Memory management
+The defaults remain:
 
-After each complete client request (in `handle_client`'s `finally` block, after
-the response is sent):
-1. `gc.collect()` -- collect Python garbage
-2. `mx.metal.clear_cache()` -- release MLX metal buffers
+| Action | Default | Behavior |
+|---|---|---|
+| Read aloud / stop | `⌥⇧/` | Toggle read-aloud playback. |
+| Pause / resume | `⌥Space` | Toggle pause only while audio is playing or paused; otherwise the key passes through. |
+| Dictation | `⌥⇧'` | Hold to record; release to stop. |
 
-This runs once per text, not once per sentence segment. Doing it between segments
-would add gc overhead to back-to-back sentence requests in the pipeline.
+**Hotkeys…** makes all three shortcuts customizable. Changes are saved and take
+effect without reinstalling the app. A modifier-less global shortcut is not
+accepted because it would swallow ordinary typing. Invalid saved values fall
+back to the defaults.
 
-Within `generate_audio`, only `del segments, audio` runs to release numpy arrays
-immediately. The heavier gc/cache-clear is deferred to idle time.
+Dictation uses key-down/key-up semantics: key-down starts recording, autorepeat
+does not restart it, and key-up stops it. Releasing a modifier before the key
+still stops an active dictation. The read-aloud and pause shortcuts retain
+their toggle behavior.
+
+The current Rust config keys are `SPEAK_HOTKEY`, `DICTATE_HOTKEY`, and
+`PAUSE_HOTKEY`; the legacy read-aloud key `READ_HOTKEY` remains a readable
+alias. Hotkey values use the persisted keycode/modifier or human-readable
+encoding. The Rust implementation must read both established forms compatibly
+or provide a lossless migration when changing its internal representation.
 
 
-## Dictation (stt_server.py, stt_clean.py)
+## Dictation
 
-Local speech-to-text, opened from the menu bar (**Dictate…**) or by holding
-`⌥⇧'` to talk and releasing to stop. TTS stays on `⌥⇧/` and pause on `⌥Space`.
+Local speech-to-text is opened from **Dictation → Dictate…** or by holding the
+configured dictation hotkey. TTS and dictation share the same menu-bar app but
+retain separate playback and recording state.
 
 ### Socket session
 
-`stt_server.py` is a persistent STT daemon that talks to the app over a
-bidirectional Unix-socket session: **start -> audio chunks -> partial events ->
-stop -> final**. Partial events stream provisional text to the panel; the final
-pass is a batch transcription that replaces the live text. This session is the
-documented exception to the one-way "no reverse communication" rule.
+When the Python STT helper is used, `stt_server.py` is a persistent daemon that
+talks to the Rust backend over a bidirectional Unix-socket session:
+**start -> audio chunks -> partial events -> stop -> final**. Partial events
+stream provisional text to the panel; the final pass is a batch transcription
+that replaces the newly dictated live text. This session is the documented
+exception to the one-way TTS request rule.
+
+The established newline-delimited JSON protocol includes `start`, `audio`,
+`stop`, `cancel`, `clean`, and `llm_clean` commands and `ready`, `partial`,
+`final`, `cancelled`, `cleaned`, and `error` events. The Rust backend may use a
+native transport internally, but must preserve the helper protocol when it
+uses `stt_server.py` directly.
 
 ### Models
 
 Transcription is local-only via mlx-audio STT models, downloaded on demand:
 
-- `parakeet-v3` (Parakeet TDT 0.6B v3) -- default, quality-first.
-- `parakeet-v2` (Parakeet v2) -- English.
-- `whisper-large-v3`, `whisper-large-v3-turbo` -- multilingual.
+- `parakeet-v3` (Parakeet TDT 0.6B v3) — default, quality-first.
+- `parakeet-v2` (Parakeet v2) — English.
+- `whisper-large-v3`, `whisper-large-v3-turbo` — multilingual.
 
-Selectable in the **Dictation -> Model** menu (`STT_MODEL`).
+Selectable in **Dictation → Model** (`STT_MODEL`).
 
 ### Panel invariants
 
@@ -303,18 +231,27 @@ Selectable in the **Dictation -> Model** menu (`STT_MODEL`).
   synthesized `⌘V` paste is delivered.
 - **Stable and tentative partials.** Confirmed text is solid; tentative words
   are dimmed. Live text is provisional until the final pass replaces it.
-- **Buttons.** Paste (`⏎`) pastes into the target app, Copy (`⌥⏎`), Clear,
-  Record/Stop; `Esc` discards.
-- **Pasteboard snapshot, promise, read receipt, restore.** Before pasting, the
+- **Transcript preservation.** Starting a new recording preserves the text
+  already in the panel. New dictation is appended, and live partials/final
+  cleanup update only the newly dictated portion. Existing transcript text and
+  user edits are not discarded by a later recording or final cleanup pass.
+- **Buttons and keys.** Paste (`⏎`) pastes into the target app, **Copy & Close
+  (`⌥⏎`)** copies the complete current transcript to the pasteboard and closes
+  the panel, Clear empties it, Record/Stop controls recording, and `Esc`
+  discards/closes. `⇧⏎` inserts a newline where appropriate.
+- **Copy & Close is independent of paste delivery.** It copies the transcript
+  even when the target app cannot accept a synthesized paste, including secure
+  input fields, and then closes the panel.
+- **Pasteboard snapshot, promise, read receipt, restore.** Before Paste, the
   app snapshots the current pasteboard. The transcript is offered as a
-  pasteboard promise; when the target app reads it (read receipt), the
-  previous clipboard is restored. If unread, the transcript stays on the
-  clipboard and the panel says so.
+  pasteboard promise; when the target app reads it (read receipt), the previous
+  clipboard is restored. If unread, the transcript stays on the clipboard and
+  the panel says so.
 - **Never inject newlines into terminals.** Pasted text must not contain
   newlines when the target is a terminal (a newline would execute the command).
 - **Permissions.** Dictation requires Microphone in addition to Accessibility
-  (which already covers the hotkey and the synthesized `⌘V` paste). It does
-  not work in secure-input fields.
+  (which covers the hotkey and synthesized paste). It does not work in
+  secure-input fields; Copy & Close provides the manual copy path.
 
 ### Cleanup pipeline
 
@@ -331,342 +268,444 @@ TTS has no LLM rewrite pass: **Dictation AI Cleanup** is the only LLM cleanup
 pass in the app.
 
 
-## Cleanup discipline
+## TTS behavioral invariants
 
-### Temp files
+These invariants apply to the Rust implementation regardless of whether a
+legacy helper is used to implement a particular stage.
 
-- speak.sh creates temp files/dirs with prefix `quoth_tts_`.
-- The pipeline tracks `_PREV_TMP_FILE` / `_PREV_TMP_DIR` and deletes after
-  `wait_audio` (ensuring afplay has finished reading).
-- `cleanup()` removes current and previous temp files.
-- The daemon cleans up orphaned `quoth_tts_*` dirs on startup.
+### Sentence-by-sentence pipeline
 
-### STATUS_FILE persists
+Text is split into sentences before generation. This is fundamental to how the
+app works:
 
-`cleanup()` does NOT remove STATUS_FILE. It persists for the Swift app to read
-the last playback position for respeak. Stale data is benign (Swift checks the
-epoch timestamp age).
+1. **Fast first audio:** Model phonemization/synthesis can be slow on long
+   text. Splitting lets the first sentence play while later ones generate.
+2. **Clean interruption:** Interrupting stops further generation. Only played
+   sentences (plus the one lookahead) are ever generated.
+3. **Sequential playback:** The next sentence is not played until the current
+   sentence has finished. Generation may overlap playback, but playback may
+   not overlap itself.
+4. **Interruption bound:** On cancellation, at most `played + 1` generations
+   have occurred (the one lookahead). Remaining sentences are never sent to
+   the selected TTS provider.
 
+The Python helper's `split_sentences()` compatibility contract is:
 
-## Error handling
+- Use pySBD (rule-based sentence boundary disambiguation) when available in the
+  venv, falling back to a regex with abbreviation protection.
+- The regex fallback does not split on colons or semicolons.
+- With Python unavailable, the legacy Bash fallback treats the whole text as a
+  single chunk.
+- Output is one line per sentence: `offset<TAB>length<TAB>sentence text`.
+  `offset` is the character position in the original text and `length` is the
+  Python code-point length of the sentence. The whole-text fallback uses
+  `0<TAB>${#1}<TAB>$1` in the legacy shell implementation.
 
-### Local failures
+### Playback state and respeak
+
+The Rust backend must use generation-guarded playback state so that a stale
+completion cannot clear the state of a newer playback request. The legacy Swift
+state machine is a useful specification:
+
+```
+IDLE --> SPEAKING:    runSpeak() sets flag=true, increments generation
+SPEAKING --> IDLE:    task completion (if generation matches saved value)
+SPEAKING --> IDLE:    stopSpeaking() (explicit clear, any generation)
+SPEAKING --> SPEAKING: respeak() kills old, starts new (generation increments twice)
+```
+
+The invariant is: the speaking flag is true if and only if there is a running
+playback request from the current generation. A generation counter prevents an
+old task completion from leaving the app IDLE while a replacement is starting.
+
+For respeak, the legacy protocol writes the full original text to `TEXT_FILE`
+and four lines to `STATUS_FILE`: epoch seconds, audio duration, sentence
+character offset, and sentence length. The app computes an approximate resume
+position from elapsed/duration and finds the nearest following sentence
+boundary. If the status has fewer than four lines, it falls back to
+`text.count * ratio`. A Rust implementation may replace these files with native
+IPC, but must preserve the approximate-resume and stale-generation behavior.
+
+### Cleanup and failure behavior
+
+- Temporary files/directories use the `quoth_tts_` prefix when the legacy
+  pipeline is used. Cleanup removes current and previous files only after
+  playback has finished reading them, and is idempotent.
+- `STATUS_FILE` persists after cleanup for respeak; stale data is benign because
+  the consumer checks its age.
+- The Python daemon cleans up orphaned temporary directories on startup.
 
 | Condition | Action |
 |---|---|
-| First sentence fails | Error dialog: re-run installer / **Install Local TTS…** |
-| Mid-stream failure | Stop silently (already played something) |
-| Daemon unavailable | Fallback to `tts_server.py --oneshot` (cold start, slow) |
-
-### Dictation failures
-
-| Condition | Action |
-|---|---|
-| STT daemon/model unavailable | First use downloads the model on demand; failure surfaces in the panel |
-| LLM cleanup error or faithfulness-guard trip | Fall back to the deterministic (or raw) transcript |
-| Paste unread by target app | Transcript stays on the clipboard; panel says so |
-| Secure-input field | Dictation does not work there |
-
-### JSON encoding
-
-`json_encode()` is a pure-bash function (no fork). It escapes `\`, `"`, newline,
-carriage return, and tab. This replaces the old `python3 -c "import json..."` call
-that forked Python once per sentence (30-80ms x N sentences = 300-800ms overhead).
-
-### Daemon communication
-
-`tts_daemon_request()` uses a python one-liner for Unix socket I/O. macOS's
-built-in `nc -U` silently drops responses from Unix sockets (sends fine but
-cannot read replies), so a python socket is required. JSON request is built
-with `json_encode`, response is parsed with bash string operations. The parser
-strips optional spaces after colons (`"key": "value"` vs `"key":"value"`)
-because Python's `json.dumps` adds them.
+| First sentence fails | Error dialog: re-run installer / **Install Local TTS…**. |
+| Mid-stream failure | Stop silently (already played something). |
+| Daemon unavailable | Fallback to `tts_server.py --oneshot` (cold start, slow), when that helper is used. |
 
 
-## Config fields
+## Python helper compatibility
 
-All fields, their bash variable names, and defaults:
+Python remains in the project only at the MLX inference and text-processing
+boundary. The following interfaces and behaviors must remain stable even as the
+Rust app replaces the Swift/Bash application layer.
 
-| Field | Bash var | Default | Notes |
+### `tts_server.py` (default Kokoro provider)
+
+A persistent Python process keeps the default Kokoro model loaded in GPU
+memory. Other providers implement the common interface without changing this
+helper's protocol.
+
+- **On-demand mode** (default): starts the daemon, which auto-shuts down after
+  5 minutes idle.
+- **Managed mode** (`--managed`): the parent app starts the daemon, which shuts
+  down when its parent dies (orphan detection via `os.getppid()`).
+- **Single-instance guarantee:** `fcntl.flock` on a lock file. A second daemon
+  exits 0 and the caller waits for the existing daemon's socket.
+- **Thread safety:** `generation_lock` serializes audio generation; each client
+  runs in a daemon thread. A new request blocks until the previous generation
+  finishes or is cancelled.
+- **Cancellation:** when the client is killed, its socket connection drops.
+  The daemon detects this via `select()` between generation segments, raises
+  `CancelledError`, and cleans up temporary files.
+- **Memory management:** after each complete client request, `gc.collect()` and
+  `mx.metal.clear_cache()` run once per text, not once per sentence segment.
+  Within generation, only `del segments, audio` releases numpy arrays
+  immediately.
+- **Oneshot fallback:** `tts_server.py --oneshot` uses the same patched model
+  path as the daemon; it must not bypass the Kokoro patches.
+
+### `stt_server.py`
+
+A persistent STT daemon mirrors the TTS daemon lifecycle: lazy model loading,
+flock, managed-parent shutdown, idle timeout, logging, and cleanup. It uses a
+bidirectional Unix-socket session with per-session audio buffering, live
+partials, a final batch decode, and optional cleanup commands.
+
+### `stt_clean.py`
+
+Provides deterministic filler removal, the dictation system prompt, the
+faithfulness guard, and the optional `mlx-lm` cleanup pass. Cleanup is
+idempotent. On a model error, refusal, implausible length change, or failed
+faithfulness check, the deterministic (or raw) transcript is used.
+
+### `normalize.py` (compatibility adapter)
+
+`normalize.py` remains the compatibility implementation for source-specific
+PDF/LaTeX/Markdown cleanup. Its stdin/stdout interface and the following
+architecture must remain stable for existing consumers:
+
+- The Rust app may invoke it as the optional first preprocessing stage when the
+  Python helper and venv are available.
+- The native `zyphra-textnorm` 0.4.3 stage runs afterward, before provider
+  synthesis.
+- The helper is not a required frontend dependency and is not part of the TTS
+  provider interface.
+
+The legacy architecture is source detection -> front-end -> shared back-end.
+Each front-end converts its source format into clean prose; the back-end never
+knows the source.
+
+- **Source detection:** score-based heuristics (`_is_latex`, `_is_markdown`)
+  with high-confidence guards and negative signals. Detection order is LaTeX
+  first, then Markdown, then PDF (default). Detection is logged to stderr.
+- **PDF front-end (`_frontend_pdf`):** ftfy mojibake fix, CRLF, invisible
+  character stripping, ligature decomposition, subscript/superscript digits,
+  Unicode fractions, hyphenated word rejoining, paragraph-aware line joining,
+  scientific notation, isotope notation, and bullet/list markers.
+- **LaTeX front-end (`_frontend_latex`):** L1 comment/preamble stripping; L2
+  custom macro expansion (with `~/.config/quoth/latex_macros.tex` cache); L3
+  environment dispatch; L4 text macros; L5 math-to-speech conversion; L6
+  pylatexenc accents and residual cleanup. Math-internal environments are
+  handled by L5, not L3.
+- **Markdown front-end (`_frontend_markdown`):** M1 YAML frontmatter and
+  Obsidian comments; M2 code blocks; M3 headings; M4 images; M5 links and
+  wikilinks; M6 text formatting; M7 math; M8 block elements; M9 HTML tag
+  stripping; M10 cleanup.
+- **Shared back-end:** Phase 0 universal typographic normalization; Phase A
+  noise removal (chemicals, URLs, citations); Phase B punctuation, abbreviations,
+  ranges, and math operators; Phase C scientific symbols, units, Greek letters,
+  and Roman numerals; Phase D final cleanup. Dependencies are ftfy and
+  pylatexenc in the venv.
+
+Text must pass through `iconv -f UTF-8 -t UTF-8//IGNORE` before being sent to
+Kokoro when the legacy shell path is used; PDF text often contains unpaired
+surrogates. Always install `phonemizer-fork`, not `phonemizer`, because the
+upstream package breaks misaki's EspeakFallback.
+
+
+## Legacy Swift/Bash compatibility notes
+
+These notes describe behavior worth preserving where old helpers remain in
+use. They are not a statement that Swift or Bash is the current app.
+
+- **Configuration priority:** environment variable > config file > hardcoded
+  default. The legacy shell saves environment variables before sourcing the
+  config and restores them afterward.
+- **Config format:** `KEY="value"` lines, with comments starting with `#`.
+  Swift, Bash, Rust, and Python helpers must agree on the same format and
+  defaults.
+- **Separate traps:** legacy Bash uses separate `EXIT`, `INT`, and `TERM`
+  traps, with cleanup idempotent and explicit `exit` in the signal handlers.
+- **Interruptible waits:** long-running subprocesses run in the background and
+  are waited on with `wait`, so SIGTERM can interrupt them.
+- **PID ownership:** toggle and cleanup remove a PID file only if it still
+  contains their own PID; children are killed before the parent where bash
+  3.2 requires it.
+- **No top-level `set -e` in `speak.sh`:** cleanup explicitly handles errors.
+- **No O(n²) bash substitutions:** avoid character-class replacement such as
+  `${VAR//[[:space:]]/}` in bash 3.2; use a regex match when only a boolean is
+  needed.
+- **Minimize forks:** JSON encoding is pure bash in the legacy path, WAV
+  duration uses shell arithmetic where possible, and the fractional epoch is
+  cached once. The Rust backend should avoid per-sentence process forks by
+  using its persistent backend/daemon boundary.
+- **Unix sockets:** macOS's built-in `nc -U` silently drops responses. Python
+  socket one-liners or native Rust socket code must be used for two-way Unix
+  socket communication.
+- **JSON parsing:** parsers must handle optional spaces after colons because
+  Python's `json.dumps` emits `"key": "value"`.
+- **Mute check:** the legacy three-tier path is in-process CoreAudio, the
+  `quoth-audio` CLI, then osascript. `QUOTH_MUTE_CHECKED=1` tells the legacy
+  script that the app already checked mute. Rust/native code must preserve the
+  mute behavior without making Swift a runtime dependency.
+- **Installer behavior:** dialogs must not abort on failure; the installer is
+  single-instance, preserves existing config, writes config before launching
+  the app, and guards Terminal.app-specific AppleScript.
+- **Activation policy:** menu-bar apps use accessory activation. Before showing
+  an alert with a text field, temporarily use regular activation and restore
+  accessory policy afterward so editing and `⌘V` work.
+
+
+## Configuration compatibility
+
+Settings remain in `~/.config/quoth/config`. The Rust app and Python helpers
+share this file; they must not introduce incompatible parallel config formats.
+The format supports blank lines, comments, single- or double-quoted values,
+unknown/legacy keys, and atomic saves.
+
+    environment variable > config file > hardcoded default
+
+Provider selection and HTTP provider settings follow the same precedence. HTTP
+credentials are resolved separately through secure storage or an environment
+variable and are never written as plaintext config values.
+
+The established fields and defaults are:
+
+| Field | Key | Default | Notes |
 |---|---|---|---|
-| Local voice | LOCAL_VOICE | bf_lily | Prefix determines lang_code |
-| Local speed | LOCAL_SPEED | 1.0 | Range: 0.5-2.0 |
-| Sentence pause | SENTENCE_PAUSE | 400 | ms at 1x speed |
-| STT model | STT_MODEL | parakeet-v3 | parakeet-v3, parakeet-v2, whisper-large-v3, whisper-large-v3-turbo |
-| STT language | STT_LANGUAGE | en | dictation language hint |
-| STT cleanup | STT_CLEANUP | on | deterministic filler removal |
-| STT AI cleanup | STT_AI_CLEANUP | off | dictation LLM post-pass |
-| STT cleanup model | STT_CLEANUP_MODEL | mlx-community/gemma-3-12b-it-qat-4bit | MLX model for Dictation AI Cleanup |
+| Local voice | `LOCAL_VOICE` | `bf_lily` | Prefix determines language; voice-mixer blends are also stored here. |
+| Local speed | `LOCAL_SPEED` | `1.0` | Range: 0.5–2.0. |
+| Sentence pause | `SENTENCE_PAUSE` | `400` | ms at 1× speed; scales inversely with speed. |
+| TTS provider | `TTS_PROVIDER` | `kokoro` | Registered provider name; Kokoro remains the default local provider. Unknown providers produce an error. |
+| TTS language | `TTS_LANGUAGE` | `en` | Provider-neutral synthesis language hint. |
+| HTTP API endpoint | `TTS_API_ENDPOINT` | `http://127.0.0.1:8080/v1/audio/speech` | HTTP(S) endpoint used by the HTTP provider adapter. |
+| HTTP API model | `TTS_API_MODEL` | `default` | Model identifier passed through the HTTP adapter. |
+| HTTP credential environment variable | `TTS_API_KEY_ENV` | `QUOTH_TTS_API_KEY` | Names the credential variable; the credential itself is kept in secure storage or the environment, not in the config file. |
+| STT model | `STT_MODEL` | `parakeet-v3` | parakeet-v3, parakeet-v2, whisper-large-v3, whisper-large-v3-turbo. |
+| STT language | `STT_LANGUAGE` | `en` | Dictation language hint. |
+| STT cleanup | `STT_CLEANUP` | `on` | Deterministic filler removal. |
+| STT AI cleanup | `STT_AI_CLEANUP` | `off` | Optional dictation LLM post-pass. |
+| STT cleanup model | `STT_CLEANUP_MODEL` | `mlx-community/gemma-3-12b-it-qat-4bit` | MLX model for Dictation AI Cleanup. |
+| Read-aloud hotkey | `SPEAK_HOTKEY` (legacy alias: `READ_HOTKEY`) | `⌥⇧/` | Persisted hotkey encoding; both forms remain readable. |
+| Dictation hotkey | `DICTATE_HOTKEY` | `⌥⇧'` | Persisted hotkey encoding. |
+| Pause hotkey | `PAUSE_HOTKEY` | `⌥Space` | Persisted hotkey encoding. |
 
-All sources (speak.sh, Quoth.swift, install-local.sh, tts_server.py,
-stt_server.py, stt_clean.py) must agree on defaults.
+All current components and installers must agree on these defaults. Existing
+keys must not be renamed or repurposed; new settings are additive. Unknown and
+legacy keys are preserved when the Rust app saves and are safely ignored by
+consumers that do not understand them. Numeric config values are validated; an
+invalid value must not silently replace an already valid setting, and a missing
+or invalid initial value uses the safe default. Config writes are atomic where
+possible, and reinstalling preserves existing settings while filling in missing
+defaults. The config is written before the app launches to avoid a first-run
+race.
 
 ### Voice -> lang_code derivation
 
-The first character of LOCAL_VOICE determines the language:
-- `a` prefix (af_heart, am_adam) -> lang_code `a` (American English)
-- `b` prefix (bf_lily, bm_george) -> lang_code `b` (British English)
+The first character of `LOCAL_VOICE` determines the language:
 
-This is passed via `${LOCAL_VOICE:0:1}` in bash.
+- `a` prefix (af_heart, am_adam) -> lang_code `a` (American English).
+- `b` prefix (bf_lily, bm_george) -> lang_code `b` (British English).
+
+The legacy shell derives this with `${LOCAL_VOICE:0:1}`; the Rust backend must
+produce the same value when invoking the Python helper.
 
 
-## File locations
+## File locations and deployment
 
-| Path | Purpose |
-|---|---|
-| `~/.config/quoth/config` | Config file (shared between Swift and bash) |
-| `~/.local/bin/speak.sh` | Installed speak script |
-| `~/.local/bin/tts_server.py` | Installed daemon |
-| `~/.local/bin/stt_server.py` | Installed dictation daemon |
-| `~/.local/bin/stt_clean.py` | Installed dictation cleanup / guard |
-| `~/.local/bin/install-local.sh` | Installed local TTS installer |
-| `~/.local/bin/quoth-audio` | Compiled CoreAudio CLI (mute check/unmute) |
-| `~/.local/bin/uninstall.command` | Installed uninstaller |
-| `~/.local/share/quoth/venv/` | Python venv with mlx-audio |
-| `~/.local/share/quoth/tts.sock` | Daemon Unix socket |
-| `~/.local/share/quoth/tts_server.pid` | Daemon PID file |
-| `~/.local/share/quoth/tts_server.lock` | Daemon flock file |
-| `~/.local/share/quoth/tts.log` | Shared log file |
-| `~/.local/share/quoth/install.log` | Installer error log (pip, swiftc output) |
-| `$TMPDIR/quoth_tts.pid` | speak.sh PID file |
-| `$TMPDIR/quoth_text` | Full text for respeak |
-| `$TMPDIR/quoth_status` | Playback position for respeak |
-| `~/Applications/Quoth.app` | Compiled menu bar app |
-| `~/Library/Services/Speak Selection.workflow` | Automator Quick Action |
-| `/tmp/quoth_install.lock` | Installer single-instance lock |
+| Path | Purpose | Status |
+|---|---|---|
+| `~/.config/quoth/config` | Shared config file | Current and Python helpers. |
+| `~/Applications/Quoth.app` | Compiled Tauri menu-bar app | Current packaging target. |
+| `~/.local/bin/tts_server.py` | Installed TTS daemon | Python helper compatibility/deployment. |
+| `~/.local/bin/stt_server.py` | Installed dictation daemon | Python helper compatibility/deployment. |
+| `~/.local/bin/stt_clean.py` | Installed dictation cleanup / guard | Python helper compatibility/deployment. |
+| `~/.local/bin/normalize.py` | Installed text normalizer | Python helper compatibility/deployment. |
+| `~/.local/bin/speak.sh` | Legacy read-aloud orchestration script | Compatibility only when retained. |
+| `~/.local/bin/quoth-audio` | Legacy CoreAudio CLI | Compatibility only when retained. |
+| `~/.local/bin/install-local.sh` | Local TTS/dictation environment installer | Packaging/runtime setup. |
+| `~/.local/share/quoth/venv/` | Python venv with mlx-audio and mlx-lm | Shared MLX runtime. |
+| `~/.local/share/quoth/tts.sock` | TTS daemon Unix socket | Python helper compatibility. |
+| `~/.local/share/quoth/stt.sock` | STT daemon Unix socket | Python helper compatibility. |
+| `~/.local/share/quoth/tts_server.pid` | TTS daemon PID file | Python helper compatibility. |
+| `~/.local/share/quoth/tts_server.lock` | TTS daemon flock file | Python helper compatibility. |
+| `~/.local/share/quoth/tts.log` | Shared log file | Runtime diagnostics. |
+| `~/.local/share/quoth/install.log` | Installer error log | Packaging diagnostics. |
+| `$TMPDIR/quoth_tts.pid` | Legacy speak.sh PID file | Legacy compatibility. |
+| `$TMPDIR/quoth_text` | Legacy full text for respeak | Legacy compatibility. |
+| `$TMPDIR/quoth_status` | Legacy playback position for respeak | Legacy compatibility. |
+| `~/Library/Services/Speak Selection.workflow` | Optional Automator Quick Action | Legacy/integration compatibility. |
+
+Installed paths are defaults, not hard-coded environment facts. The Rust app
+must use configurable paths with neutral defaults and must not depend on a
+developer's absolute paths.
+
+
+## Packaging and public releases
+
+1. **Build the current app with Rust/Tauri.** Use Rust 1.88 or newer. The
+   release must contain the Rust binary and Tauri frontend assets, not require
+   end users to compile Swift or Bash. A source archive may be published as an
+   additional artifact, but is not a substitute for the app package.
+2. **Package a macOS app/DMG.** Bundle the app icon, menu-bar plist settings,
+   Microphone usage description, frontend assets, and any Python helper
+   resources needed by the release. The Python venv and large models are
+   installed or downloaded on demand rather than requiring a developer's local
+   environment.
+3. **Preserve third-party license and notice files.** Include the upstream
+   `zyphra-textnorm` 0.4.3 `LICENSE`, `NOTICE`, and `licenses/` texts in the
+   source distribution and app/release third-party notices. Do not replace them
+   with Quoth's Unlicense or omit the NeMo, sacremoses, or Unicode CLDR notices.
+4. **Preserve permissions across updates.** Use the project's stable signing
+   identity for public releases. The updater verifies the new build's signing
+   identity before replacing the app; a differently signed or tampered build is
+   rejected.
+5. **Decouple releases from HEAD.** Download links point to a released asset,
+   such as `releases/latest/download/quoth.dmg`, not a main-branch archive.
+   Build from a tagged, clean commit and publish both a versioned asset and the
+   stable `quoth.dmg` asset where the release workflow uses both.
+6. **Publish deliberately.** Release notes come from `CHANGELOG.md`; create a
+   draft release, review it, and publish manually. Do not include credentials,
+   secrets, local absolute paths, or development-only configuration in public
+   artifacts or release notes.
+7. **Keep public architecture documentation current.** Public documentation
+   must describe Rust/Tauri as the current app and must not present the legacy
+   Swift/Bash implementation as the active architecture. Legacy provider-specific
+   configuration and committed credentials must not reappear in current public
+   documentation; optional HTTP provider settings are documented without secrets.
 
 
 ## Testing
 
-### Test philosophy
-
 Tests are organized by concern, not by file. Each section tests one behavior or
-invariant. Simulations mirror the actual pipeline structure to catch real bugs
-(they have already caught the trap bug and several timing issues).
+invariant. Simulations and mocks mirror the actual pipeline structure to catch
+real bugs.
 
-### Simulation structure
+The Rust/Tauri implementation needs tests for backend state, hotkeys, config
+compatibility, provider registration and adapters, preprocessing order and
+fallback, secure credential handling, menu actions, dictation transcript
+preservation, Copy & Close, and packaging. The existing Python/shell tests
+remain useful for helper compatibility, but they do not replace Rust/Tauri
+tests.
 
 Pipeline simulations replace real TTS/playback with lightweight stubs:
-- `run_tts` writes sentence text to a file (10ms sleep for generation time).
-- `play_audio` logs the sentence and starts a background sleep (simulated playback).
-- Traps match speak.sh exactly: `trap cleanup EXIT; trap 'exit 143' TERM; trap 'exit 130' INT`.
 
-Interrupt tests use `_run_interrupt_test` which:
-1. Starts the simulation in the background.
-2. Polls for N plays to complete.
-3. Sends SIGTERM.
-4. Verifies generation count <= played + 1 (the lookahead invariant).
+- `run_tts` writes sentence text to a file (10 ms sleep for generation time).
+- `play_audio` logs the sentence and starts a background sleep (simulated
+  playback).
+- Interrupt tests start the simulation in the background, poll for N plays to
+  complete, send SIGTERM, and verify generation count <= played + 1.
 
-### What tests verify
+What tests verify:
 
-- Config priority (env > file > default)
-- Local-only TTS routing (no backend selector; missing local TTS offers install)
-- Signal handling (cleanup kills children, removes correct files, preserves other instances' PID files)
-- Pipeline ordering (gen/play overlap, wait before next play)
-- Sentence splitting (offsets, edge cases, fallback)
-- isSpeakingFlag state machine invariants (all writes locked, generation-guarded)
-- Swift structure (methods exist, wiring correct)
-- File lifecycle (temp files cleaned, STATUS_FILE persists)
-- Daemon robustness (flock, socket cleanup, cancellation, memory management)
-- Dictation: deterministic filler cleanup, LLM faithfulness guard fallback, STT socket session, pasteboard snapshot/read-receipt/restore
+- Config priority (env > file > default), validation, unknown-key preservation,
+  and provider-setting round trips.
+- Default Kokoro selection, registration of additional local/HTTP providers,
+  unknown-provider errors, optional credentials, and explicit network behavior.
+- Default-local TTS routing, optional-provider routing, and the
+  missing-local-environment install offer.
+- Preprocessing order (`normalize.py` compatibility cleanup before
+  `zyphra-textnorm`), unsupported-language/error fallback without text loss,
+  and golden currency, number, unit, abbreviation, Markdown, and math cases.
+- Signal handling, cancellation, and PID-file ownership where legacy helpers
+  are used.
+- Pipeline ordering (generation/play overlap, sequential playback, and the
+  interruption bound).
+- Sentence splitting offsets, edge cases, and fallback behavior.
+- Playback state generation guards and respeak behavior.
+- File lifecycle (temporary files cleaned, status persists).
+- Daemon robustness (flock, socket cleanup, cancellation, memory management).
+- Dictation deterministic cleanup, LLM faithfulness-guard fallback, STT socket
+  session, transcript preservation, pasteboard snapshot/read-receipt/restore,
+  and Copy & Close.
+- Rust/Tauri frontend/backend wiring, release artifact contents, and
+  third-party license/notice presence.
 
-
-## Performance
-
-### Critical rule: no O(n^2) bash substitutions
-
-**Never** use `${VAR//[[:space:]]/}` or any `${VAR//[char-class]/replacement}`
-in bash 3.2 (macOS default). These are O(n^2) for character class patterns.
-A 6KB text takes ~12 seconds per call.
-
-Use `[[ "$VAR" =~ [^[:space:]] ]]` instead (builtin, no fork, short-circuits
-on first match, O(n) worst case).
-
-### Minimize forks in hot paths
-
-speak.sh runs on every hotkey press. Each `fork+exec` costs 5-50ms. Rules:
-
-1. **json_encode is pure bash.** No python3 fork per sentence.
-2. **tts_daemon_request uses python socket.** One fork per daemon request
-   (`nc -U` is broken on macOS -- silently drops responses from Unix sockets).
-   Dictation's `stt_server.py` uses the same python-socket approach for its
-   bidirectional session.
-3. **wav_duration uses pure bash arithmetic.** `stat -f%z` for file size,
-   then shell arithmetic for 24kHz mono 16-bit WAV: `(bytes - 44) * 1000 / 48000`.
-   Falls back to afinfo for non-WAV files.
-4. **Fractional epoch is cached once.** `perl -MTime::HiRes` runs once at startup.
-   Subsequent calls use `_BASE_EPOCH + (SECONDS - _BASE_SECONDS)` with pure bash
-   arithmetic (no fork per sentence).
-
-### Profiling
-
-`tests/profile.sh` measures each phase of speak.sh. Run it to identify
-regressions or new optimization opportunities:
-
-```bash
-bash tests/profile.sh                  # uses default 2KB test text
-bash tests/profile.sh "custom text"    # profile specific text
-```
-
-Color-coded output: green (<10ms), yellow (10-100ms), red (>100ms).
+The legacy `tests/test.sh` supports `--fast`, `--list`, and a positional
+case-insensitive section filter. When python3 is stubbed in tests, the stub
+must guard against `tts_server.py` so the daemon lock-conflict path does not
+add 30 seconds per sentence.
 
 
 ## Rules for changes
 
-1. **Default values must match** across speak.sh, Quoth.swift, install-local.sh, tts_server.py, stt_server.py, and stt_clean.py.
-
-2. **Traps must be separate.** Never use `trap handler EXIT INT TERM`. Always:
-   ```bash
-   trap cleanup EXIT
-   trap 'cleanup; exit 130' INT
-   trap 'cleanup; exit 143' TERM
-   ```
-   Or the shorter form (relying on EXIT for cleanup):
-   ```bash
-   trap cleanup EXIT
-   trap 'exit 143' TERM
-   trap 'exit 130' INT
-   ```
-
-3. **Background + wait for interruptibility.** Any long-running subprocess
-   (python, mlx_audio) must run with `&` then `wait $PID` so SIGTERM
-   can interrupt the wait.
-
-4. **PID file ownership checks.** Always check `cat "$PID_FILE" == "$$"` before
-   removing a PID file. Another instance may have overwritten it.
-
-5. **Pipeline overlap pattern.** The loop must follow: `gen -> wait_audio ->
-   cleanup_prev -> play_audio`. Never wait and play in the same step.
-
-6. **STATUS_FILE always 4 lines.** `play_audio` always writes 4 lines using
-   `${1:-0}` defaults. Swift's `sentenceLen > 0` guard handles the fallback case.
-
-7. **Cleanup is idempotent.** All cleanup operations must be safe to call multiple
-   times (kill dead PIDs, rm missing files).
-
-8. **No set -e in speak.sh.** The script does not use `set -e` at the top level.
-   Functions must not introduce it. `cleanup()` explicitly calls `set +e`.
-
-9. **phonemizer-fork, not phonemizer.** The upstream `phonemizer` package breaks
-   misaki's EspeakFallback. Always install `phonemizer-fork`.
-
-10. **iconv before TTS.** Text must pass through `iconv -f UTF-8 -t UTF-8//IGNORE`
-    before being sent to Kokoro. PDF text often contains unpaired surrogates.
-
-11. **pySBD for sentence splitting.** The venv installs `pysbd` for high-quality
-    sentence boundary detection. The regex fallback must not split on colons or
-    semicolons and must protect common abbreviations (`Mr.`, `Dr.`, etc.).
-
-12. **Numeric config values are validated.** `_validate_num` rejects non-numeric
-    LOCAL_SPEED, SENTENCE_PAUSE, etc. and falls back to defaults.
-
-13. **Use `xcrun swiftc`, not bare `swiftc`.** `xcrun` resolves the compiler
-    through Xcode's toolchain, ensuring the correct SDK is used even when the
-    CLT version doesn't match the macOS version.
-
-14. **Installer dialogs must not abort on failure.** Every `$(osascript ...)`
-    call in install.command and uninstall.command must end with `|| true`. Without
-    it, `set -e` silently kills the script when a user presses Escape or osascript
-    fails. Error messages interpolated into osascript strings must be sanitized
-    with `tr '"\\' "'/"` to prevent quote injection.
-
-15. **No `set +e` toggles in install.command.** Use `if cmd; then ok=0; else
-    ok=$?; fi` instead of `set +e; cmd; rc=$?; set -e`. The `if` pattern is
-    clearer about intent and doesn't leave a window where failures are silently
-    ignored.
-
-16. **Installer is single-instance.** `mkdir /tmp/quoth_install.lock` acts as
-    an atomic lock. Stale locks (dead PID) are reclaimed. The lock is removed in
-    the EXIT trap.
-
-17. **Re-install preserves user config.** When `~/.config/quoth/config` already
-    exists, the installer leaves existing settings (voice, speed, cleanup,
-    dictation model, etc.) untouched and only fills in missing defaults.
-    There are no backend fields to update.
-
-18. **Config is written before the app launches.** The config write block must
-    appear before `open "$APP_BUNDLE"` to avoid a first-run race where the Swift
-    app reads stale defaults.
-
-19. **Terminal.app calls must be guarded.** Both install.command and
-    uninstall.command use `$_IS_TERMINAL_APP` to skip Terminal.app-specific
-    AppleScript when the user runs the script in iTerm2, Warp, or another
-    terminal. Cleanup closes the specific window by ID, not `front window`.
-
-20. **nc -U is broken on macOS.** The built-in netcat sends data over Unix
-    sockets but silently drops responses. Always use a python socket one-liner
-    for two-way Unix socket communication.
-
-21. **JSON parsing must handle spaces after colon.** Python's `json.dumps`
-    outputs `"key": "value"`. Bash string operations must strip the optional
-    space: `${resp#*\"key\":}` then `${val# }`.
-
-22. **Mute check is three-tier.** From the app: in-process CoreAudio
-    (microseconds). Standalone: `quoth-audio` CLI (35ms). Last resort:
-    osascript (80-500ms). `QUOTH_MUTE_CHECKED=1` env var tells speak.sh
-    the app already handled it.
-
-23. **Profiler detects daemon bypass.** When daemon communication fails,
-    speak.sh falls back to cold model loading (~3s). `tests/profile.sh`
-    checks for this and prints a warning so silent fallbacks don't go
-    unnoticed.
-
-24. **Releases decouple users from HEAD.** Download links point to
-    `releases/latest/download/quoth.zip`, not the main branch archive.
-    To cut a new release:
-    `git archive --format=zip --prefix=quoth/ -o /tmp/quoth.zip HEAD`
-    then `gh release create vX.Y.Z /tmp/quoth.zip --title "Quoth vX.Y.Z" --notes "..."`.
-    The `/latest/` URL auto-resolves to the newest release.
-
-25. **Text normalization runs before TTS.** `normalize_text()` in speak.sh
-    calls `normalize.py` (standalone Python module) via stdin/stdout, with a
-    bash `sed` fallback for hyphen rejoining when Python is unavailable.
-    Architecture: source detection -> front-end -> shared back-end. Each
-    front-end converts its source format into clean prose; the back-end never
-    knows the source.
-    **Source detection:** Score-based heuristics (`_is_latex`, `_is_markdown`)
-    with high-confidence guards and negative signals. Detection order: LaTeX
-    first (higher specificity, with ATX heading as negative signal), then
-    Markdown, then PDF (default). Detection is logged to stderr.
-    **PDF front-end (`_frontend_pdf`):** ftfy mojibake fix, CRLF, invisible
-    character stripping, ligature decomposition, subscript/superscript digits,
-    Unicode fractions, hyphenated word rejoining, paragraph-aware line joining,
-    scientific notation, isotope notation, bullet/list markers.
-    **LaTeX front-end (`_frontend_latex`):** L1: comment/preamble stripping.
-    L2: custom macro expansion (with ~/.config/quoth/latex_macros.tex cache).
-    L3: environment dispatch table (equation, align, figure, table, lists,
-    theorem-likes, skips). L4: text macros (sections, citations, cross-refs,
-    siunitx, mhchem, special chars). L5: math-to-speech conversion (22-rule
-    cascade producing word-form English). L6: pylatexenc accents + residual
-    cleanup. Math-internal environments (pmatrix, cases, etc.) are handled
-    by L5, not L3.
-    **Markdown front-end (`_frontend_markdown`):** M1: YAML frontmatter +
-    Obsidian comments. M2: code blocks. M3: headings. M4: images. M5: links
-    + wikilinks. M6: text formatting (bold, italic, strikethrough, inline
-    code). M7: math (reuses `_math_to_speech`). M8: block elements (tables,
-    blockquotes, lists, horizontal rules). M9: HTML tag stripping. M10: cleanup.
-    **Shared back-end:** Phase 0: universal typographic normalization (smart
-    quotes, minus, ellipsis, exotic whitespace). Phase A: noise removal (chemicals,
-    URLs, citations). Phase B: punctuation, abbreviations, ranges, math operators.
-    Phase C: scientific symbols, units, Greek letters, Roman numerals. Phase D:
-    final cleanup. Dependencies: ftfy and pylatexenc (installed in venv).
-
-26. **Dictation paste is promise + read receipt.** Snapshot the pasteboard,
-    offer the transcript as a pasteboard promise, re-activate the target app
-    and synthesize `⌘V`; restore the snapshot once the read receipt arrives.
-    If unread, leave the transcript on the clipboard and say so in the panel.
-    Never paste newlines into terminals. The STT socket session is the only
-    reverse-communication path allowed; TTS stays one-way.
-
-27. **Cmd+V paste requires .regular activation policy.** Menu bar apps use
-    `.accessory` activation policy, which means no Edit menu and no Cmd+V.
-    Before showing any `NSAlert` with a text field, temporarily switch to
-    `NSApp.setActivationPolicy(.regular)` and restore with
-    `defer { NSApp.setActivationPolicy(.accessory) }`.
-
-28. **Test suite supports filtering and fast mode.** `tests/test.sh` accepts
-    `--fast` (skip slow network tests), `--list` (print section names and
-    exit), and a positional filter argument (case-insensitive substring match
-    on section names). When python3 is stubbed in tests, the stub must guard
-    against `tts_server.py` (`case "$arg" in *tts_server.py) exit 1`) to
-    prevent the daemon lock-conflict path from adding 30s per sentence.
+1. **Rust/Tauri is the current architecture.** Do not reintroduce Swift/AppKit
+   or Bash as the primary app, UI, or orchestration layer.
+2. **Keep Python at the MLX/text boundary.** Python helpers may provide
+   inference and text processing, but not the menu bar, global hotkeys, panel,
+   or canonical app state.
+3. **Keep TTS provider-neutral.** A common provider interface and registry
+   support Kokoro (the default local provider), other local models, and HTTP API
+   providers. Preprocessing and playback do not depend on provider-specific
+   types.
+4. **Keep the four TTS stages separate.** Text preprocessing, synthesis,
+   credentials, and playback have distinct boundaries. HTTP credentials use
+   secure storage or an environment variable; the default Kokoro path needs no
+   credential.
+5. **Default values must match** across the Rust app, Python helpers, and any
+   installers that write config.
+6. **Preserve the sentence pipeline and interruption bound.** Generation may
+   overlap playback; playback may not overlap itself.
+7. **Guard playback state by generation.** A stale task completion must not
+   clear a newer playback state.
+8. **Preserve dictation transcript text.** New recordings append to existing
+   panel text; final cleanup replaces only the newly dictated portion.
+9. **Copy & Close copies and closes.** It copies the complete current
+   transcript to the pasteboard and closes the panel without requiring a paste
+   into the target app.
+10. **Keep hotkeys customizable.** Defaults remain `⌥⇧/`, `⌥Space`, and `⌥⇧'`;
+    saved shortcuts use the compatible config keys and encoding.
+11. **Keep cleanup idempotent.** All cleanup operations are safe to call multiple
+    times (kill dead PIDs, remove missing files).
+12. **Validate numeric config values.** Invalid `LOCAL_SPEED`,
+    `SENTENCE_PAUSE`, and related values must not silently replace a valid
+    setting; safe defaults apply only when no valid value exists.
+13. **Use pySBD for sentence splitting when available.** The regex fallback
+    must not split on colons or semicolons and must protect common abbreviations.
+14. **Use `phonemizer-fork`, not `phonemizer`.** The upstream package breaks
+    misaki's EspeakFallback.
+15. **Pass text through iconv before TTS** on the legacy shell path.
+16. **Use background + wait for interruptible legacy subprocesses.** Any
+    long-running subprocess in `speak.sh` runs with `&` then `wait $PID`.
+17. **Check PID file ownership before removal.** Another instance may have
+    overwritten the file.
+18. **Keep dictation paste promise + read receipt.** Snapshot the pasteboard,
+    offer the transcript as a promise, re-activate the target app and synthesize
+    `⌘V`; restore the snapshot once the read receipt arrives. If unread, leave
+    the transcript on the clipboard and say so in the panel.
+19. **Never paste newlines into terminals.**
+20. **Keep the STT socket session bidirectional.** TTS remains one-way from the
+    backend's perspective.
+21. **Guard Terminal.app calls in installers.** Skip Terminal.app-specific
+    AppleScript when running in another terminal; close the specific window by
+    ID, not `front window`.
+22. **Releases decouple users from HEAD.** Build and download released assets,
+    not a main-branch archive; public releases follow the packaging rules above.
+23. **Use the confirmed preprocessing stage.** Run optional `normalize.py`
+    compatibility cleanup before native `zyphra-textnorm` 0.4.3, then pass the
+    result to the provider-neutral synthesis interface. Preserve the last
+    successfully cleaned text when a stage is unavailable or fails.
+24. **Require Rust 1.88 or newer.** Do not build the Rust application or its
+    `zyphra-textnorm` dependency with an older toolchain.
+25. **Preserve third-party license and notice requirements.** Retain the
+    `zyphra-textnorm` `LICENSE`, `NOTICE`, and `licenses/` texts in source and
+    public release distributions; Quoth's Unlicense does not supersede them.

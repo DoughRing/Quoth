@@ -69,6 +69,40 @@ header() {
 
 step() { printf '  \033[32m✓\033[0m  %s\n' "$1"; }
 
+# Patch one value in an existing plist without discarding Tauri's metadata.
+_set_plist() {
+    local plist="$1" key="$2" type="$3" value="$4"
+    plutil -replace "$key" "-$type" "$value" "$plist" 2>/dev/null ||
+        plutil -insert "$key" "-$type" "$value" "$plist"
+}
+
+# Locate the app produced by a standard Tauri v2 build.
+_find_tauri_app() {
+    local root="$1" target candidate
+    local targets=()
+    if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+        targets+=("$CARGO_TARGET_DIR")
+    fi
+    targets+=("$root/src-tauri/target" "$root/target")
+    for target in "${targets[@]}"; do
+        case "$target" in
+            /*) ;;
+            *) target="$root/$target" ;;
+        esac
+        for candidate in \
+            "$target/release/bundle/macos/Quoth.app" \
+            "$target/release/bundle/macos/quoth.app"; do
+            if [ -d "$candidate" ]; then
+                printf '%s\n' "$candidate"
+                return 0
+            fi
+        done
+    done
+    find "$root/src-tauri/target/release/bundle/macos" \
+         "$root/target/release/bundle/macos" \
+         -maxdepth 1 -type d -name '*.app' -print 2>/dev/null | head -1 || true
+}
+
 spin() {
     tput civis 2>/dev/null || true
     (
@@ -91,7 +125,7 @@ unspin() {
 }
 
 # ── Welcome ───────────────────────────────────────────────────────
-result=$(osascript -e 'button returned of (display dialog "Welcome to Quoth!\n\nThis installer will:\n  • Copy the speak script into ~/.local/bin\n  • Build a menu bar app that registers ⌥⇧/ as a global hotkey\n  • Install local TTS (Kokoro, ~350 MB) for natural offline speech; dictation models download on demand (Apple Silicon)" with title "Quoth" buttons {"Quit", "Continue"} default button "Continue" with icon note)' 2>/dev/null || true)
+result=$(osascript -e 'button returned of (display dialog "Welcome to Quoth!\n\nThis installer will:\n  • Copy the helper scripts into ~/.local/bin\n  • Build a menu bar app that registers ⌥⇧/ as a global hotkey\n  • Install local TTS (Kokoro, ~350 MB) for natural offline speech; dictation models download on demand (Apple Silicon)" with title "Quoth" buttons {"Quit", "Continue"} default button "Continue" with icon note)' 2>/dev/null || true)
 [ "$result" = "Quit" ] && exit 0
 _focus_terminal
 
@@ -121,6 +155,10 @@ if [ -f "$_LOG_FILE" ] && [ "$(stat -f%z "$_LOG_FILE" 2>/dev/null || echo 0)" -g
 fi
 printf '\n══ Install run: %s ══\n\n' "$(date)" >> "$_LOG_FILE"
 
+# The CoreAudio helper is optional in the Rust/Tauri rewrite. When its Swift
+# source is present, keep the existing CLT setup for that helper.
+if [ -f "$SCRIPT_DIR/quoth-audio.swift" ]; then
+
 # ── Ensure Xcode Command Line Tools match macOS version ──────────
 _os_major=$(sw_vers -productVersion | cut -d. -f1)
 _clt_major=$(pkgutil --pkg-info=com.apple.pkg.CLTools_Executables 2>/dev/null \
@@ -135,7 +173,7 @@ if [ -z "$_clt_major" ] || [ "$_clt_major" != "$_os_major" ]; then
 
     if [ -n "$_clt_label" ]; then
         spin "Installing $_clt_label (this may take a few minutes)…"
-        if osascript -e "do shell script \"softwareupdate --install \\\"$_clt_label\\\"\" with prompt \"Quoth needs to update Command Line Tools to compile the settings app.\" with administrator privileges" \
+        if osascript -e "do shell script \"softwareupdate --install \\\"$_clt_label\\\"\" with prompt \"Quoth needs to update Command Line Tools to compile the audio helper.\" with administrator privileges" \
             >> "$_LOG_FILE" 2>&1; then
             :
         fi
@@ -151,7 +189,7 @@ if [ -z "$_clt_major" ] || [ "$_clt_major" != "$_os_major" ]; then
         step "Command Line Tools updated"
     elif [ "${settings_result:-}" = "Install" ]; then
         printf '  \033[33m⚠\033[0m  Command Line Tools could not be updated\n'
-        printf '      The settings app may fail to compile.\n'
+        printf '      The audio helper may fail to compile.\n'
     fi
 fi
 
@@ -164,6 +202,8 @@ if ! xcrun swiftc --version >/dev/null 2>&1; then
         _focus_terminal
     fi
 fi
+
+fi  # quoth-audio.swift
 
 # ── Install mlx-audio (local TTS) ────────────────────────────────
 spin "Installing local TTS (Kokoro) — downloads ~350 MB, may take a few minutes…"
@@ -217,10 +257,17 @@ if [ -f "$SCRIPT_DIR/uninstall.command" ]; then
     chmod +x "$INSTALL_DIR/uninstall.command"
 fi
 chmod +x "$INSTALL_DIR/speak.sh" "$INSTALL_DIR/install-local.sh"
-# Compile quoth-audio (fast mute check via CoreAudio, replaces osascript)
+# Install quoth-audio (fast mute check via CoreAudio, replaces osascript).
+# Prefer the existing Swift helper, but accept a prebuilt/Rust helper too.
 if [ -f "$SCRIPT_DIR/quoth-audio.swift" ]; then
-    xcrun swiftc "$SCRIPT_DIR/quoth-audio.swift" -o "$INSTALL_DIR/quoth-audio" -O 2>>"$_LOG_FILE" && \
-        chmod +x "$INSTALL_DIR/quoth-audio" || true
+    xcrun swiftc "$SCRIPT_DIR/quoth-audio.swift" -o "$INSTALL_DIR/quoth-audio" -O 2>>"$_LOG_FILE" || true
+elif [ -f "$SCRIPT_DIR/quoth-audio" ]; then
+    cp -f "$SCRIPT_DIR/quoth-audio" "$INSTALL_DIR/quoth-audio"
+elif [ -f "$SCRIPT_DIR/src-tauri/target/release/quoth-audio" ]; then
+    cp -f "$SCRIPT_DIR/src-tauri/target/release/quoth-audio" "$INSTALL_DIR/quoth-audio"
+fi
+if [ -f "$INSTALL_DIR/quoth-audio" ]; then
+    chmod +x "$INSTALL_DIR/quoth-audio"
 fi
 step "Scripts copied to ~/.local/bin"
 
@@ -463,7 +510,7 @@ if [ -f "$_EXISTING_CONFIG" ]; then
     _has_stt_cleanup_model=false
     while IFS= read -r line; do
         case "$line" in
-            TTS_BACKEND=*|TTS_BACKENDS_INSTALLED=*|VOICE_ID=*|MODEL_ID=*|STABILITY=*|SIMILARITY_BOOST=*|STYLE=*|USE_SPEAKER_BOOST=*|SPEED=*|LLM_CLEANUP=*|LLM_BACKEND=*|LLM_MODEL=*|OLLAMA_HOST=*|OLLAMA_MODEL=*)
+            TTS_BACKEND=*|TTS_BACKENDS_INSTALLED=*|VOICE_ID=*|MODEL_ID=*|STABILITY=*|SIMILARITY_BOOST=*|STYLE=*|USE_SPEAKER_BOOST=*|SPEED=*|LLM_*=*|OLLAMA_*=*)
                 ;;
             LOCAL_VOICE=*)       _has_local_voice=true;       printf '%s\n' "$line" ;;
             LOCAL_SPEED=*)       _has_local_speed=true;       printf '%s\n' "$line" ;;
@@ -484,6 +531,15 @@ if [ -f "$_EXISTING_CONFIG" ]; then
     $_has_stt_cleanup       || printf 'STT_CLEANUP="on"\n' >> "$_TMPCONF"
     $_has_stt_ai_cleanup    || printf 'STT_AI_CLEANUP="off"\n' >> "$_TMPCONF"
     $_has_stt_cleanup_model || printf 'STT_CLEANUP_MODEL="mlx-community/gemma-3-12b-it-qat-4bit"\n' >> "$_TMPCONF"
+    # Backfill Rust provider and hotkey settings without replacing user values.
+    grep -q '^READ_HOTKEY=' "$_TMPCONF" || printf 'READ_HOTKEY="44:655360"\n' >> "$_TMPCONF"
+    grep -q '^PAUSE_HOTKEY=' "$_TMPCONF" || printf 'PAUSE_HOTKEY="49:524288"\n' >> "$_TMPCONF"
+    grep -q '^DICTATE_HOTKEY=' "$_TMPCONF" || printf 'DICTATE_HOTKEY="39:655360"\n' >> "$_TMPCONF"
+    grep -q '^TTS_PROVIDER=' "$_TMPCONF" || printf 'TTS_PROVIDER="kokoro"\n' >> "$_TMPCONF"
+    grep -q '^TTS_LANGUAGE=' "$_TMPCONF" || printf 'TTS_LANGUAGE="en"\n' >> "$_TMPCONF"
+    grep -q '^TTS_API_ENDPOINT=' "$_TMPCONF" || printf 'TTS_API_ENDPOINT="http://127.0.0.1:8080/v1/audio/speech"\n' >> "$_TMPCONF"
+    grep -q '^TTS_API_MODEL=' "$_TMPCONF" || printf 'TTS_API_MODEL="default"\n' >> "$_TMPCONF"
+    grep -q '^TTS_API_KEY_ENV=' "$_TMPCONF" || printf 'TTS_API_KEY_ENV="QUOTH_TTS_API_KEY"\n' >> "$_TMPCONF"
     mv "$_TMPCONF" "$_EXISTING_CONFIG"
     step "Config updated (existing settings preserved)"
 else
@@ -496,20 +552,58 @@ STT_LANGUAGE="en"
 STT_CLEANUP="on"
 STT_AI_CLEANUP="off"
 STT_CLEANUP_MODEL="mlx-community/gemma-3-12b-it-qat-4bit"
+READ_HOTKEY="44:655360"
+PAUSE_HOTKEY="49:524288"
+DICTATE_HOTKEY="39:655360"
+TTS_PROVIDER="kokoro"
+TTS_LANGUAGE="en"
+TTS_API_ENDPOINT="http://127.0.0.1:8080/v1/audio/speech"
+TTS_API_MODEL="default"
+TTS_API_KEY_ENV="QUOTH_TTS_API_KEY"
 CFGEOF
     step "Default config created"
 fi
 
-# ── Build and install settings menu bar app ───────────────────────
+# ── Build and install the Rust/Tauri menu bar app ─────────────────
 if [ "$settings_result" = "Install" ]; then
     APP_BUNDLE="$HOME/Applications/Quoth.app"
     APP_BINARY="$APP_BUNDLE/Contents/MacOS/Quoth"
 
-    mkdir -p "$APP_BUNDLE/Contents/MacOS"
-
-    # Compile — use xcrun for proper SDK resolution
-    spin "Compiling app…"
-    if xcrun swiftc "$SCRIPT_DIR/Quoth.swift" -o "$APP_BINARY" -O 2>>"$_LOG_FILE"; then
+    spin "Building Quoth with Tauri…"
+    if (
+        set -e
+        cd "$SCRIPT_DIR"
+        for _tool in node npm npx cargo; do
+            command -v "$_tool" >/dev/null 2>&1 || {
+                echo "Missing $_tool; install Node.js, Rust, and the Tauri v2 CLI." >&2
+                exit 1
+            }
+        done
+        if [ -f package.json ]; then
+            _PROJECT_DIR="$PWD"
+        elif [ -f frontend/package.json ]; then
+            _PROJECT_DIR="$PWD/frontend"
+        else
+            echo "package.json not found at the repository root or in frontend/." >&2
+            exit 1
+        fi
+        cd "$_PROJECT_DIR"
+        if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+        else
+            npm install --no-audit --no-fund
+        fi
+        # Tauri's beforeBuildCommand builds the frontend. The config path is
+        # explicit for the frontend/package.json layout.
+        if [ -f "$PWD/src-tauri/tauri.conf.json" ]; then
+            npx tauri build --bundles app
+        elif [ -f "$PWD/../src-tauri/tauri.conf.json" ]; then
+            npx tauri build --config "$PWD/../src-tauri/tauri.conf.json" --bundles app
+        else
+            echo "src-tauri/tauri.conf.json not found." >&2
+            exit 1
+        fi
+    ) >>"$_LOG_FILE" 2>&1; then
         compile_ok=0
     else
         compile_ok=$?
@@ -517,90 +611,70 @@ if [ "$settings_result" = "Install" ]; then
     unspin
 
     if [ $compile_ok -ne 0 ]; then
-        printf '  \033[31m✗\033[0m  Compilation failed\n'
+        printf '  \033[31m✗\033[0m  Build failed\n'
         printf '\n'
-        _swift_err=$(grep -iE '(^error|^fatal|cannot|undefined|no such)' "$_LOG_FILE" \
+        _build_err=$(grep -iE '(^error|^fatal|cannot|undefined|no such|missing)' "$_LOG_FILE" \
             | tail -3 | tr '"\\' "'/" | head -c 500)
-        [ -z "$_swift_err" ] && _swift_err=$(tail -3 "$_LOG_FILE" 2>/dev/null | tr '"\\' "'/")
-        _swift_ver=$(xcrun swiftc --version 2>/dev/null | head -1 || echo "swiftc not found")
-        printf '  Swift: %s\n' "$_swift_ver" >> "$_LOG_FILE"
-        osascript -e "display dialog \"Could not compile the settings app.\n\n${_swift_err:-Unknown error.}\n\nTry updating Xcode Command Line Tools:\n  sudo rm -rf /Library/Developer/CommandLineTools\n  xcode-select --install\n\nFull log: ~/.local/share/quoth/install.log\" with title \"Quoth\" buttons {\"OK\"} default button \"OK\" with icon caution" 2>/dev/null || true
+        [ -z "$_build_err" ] && _build_err=$(tail -3 "$_LOG_FILE" 2>/dev/null | tr '"\\' "'/")
+        osascript -e "display dialog \"Could not build the Quoth app.\n\n${_build_err:-Unknown error.}\n\nInstall Node.js, Rust, and the Tauri v2 CLI, then re-run the installer.\n\nFull log: ~/.local/share/quoth/install.log\" with title \"Quoth\" buttons {\"OK\"} default button \"OK\" with icon caution" 2>/dev/null || true
         _focus_terminal
     else
-        step "App compiled"
-
-        # Info.plist
-        cat > "$APP_BUNDLE/Contents/Info.plist" << 'END_PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key>
-    <string>Quoth</string>
-    <key>CFBundleIdentifier</key>
-    <string>com.quoth.app</string>
-    <key>CFBundleName</key>
-    <string>Quoth</string>
-    <key>CFBundleVersion</key>
-    <string>1.0</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
-    <key>LSUIElement</key>
-    <true/>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-    <key>NSMicrophoneUsageDescription</key>
-    <string>Quoth records your voice to transcribe dictation on this Mac.</string>
-    <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
-</dict>
-</plist>
-END_PLIST
-
-        # Generate app icon
-        spin "Generating app icon…"
-        mkdir -p "$APP_BUNDLE/Contents/Resources"
-        _ICONTMP=$(mktemp -d)
-        _ICONSET="$_ICONTMP/AppIcon.iconset"
-        mkdir -p "$_ICONSET"
-        _ICONSCRIPT=$(mktemp /tmp/genicon_XXXXXX)
-        cat > "$_ICONSCRIPT" << 'SWIFT_END'
-import AppKit
-let dir = CommandLine.arguments[1]
-func px(_ n: Int) -> Data? {
-    let s = CGFloat(n)
-    guard let ctx = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8,
-        bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-    ctx.addPath(CGPath(roundedRect: CGRect(x:0, y:0, width:s, height:s),
-        cornerWidth:s*0.22, cornerHeight:s*0.22, transform:nil))
-    ctx.setFillColor(CGColor(red:0.15, green:0.47, blue:0.96, alpha:1))
-    ctx.fillPath()
-    NSGraphicsContext.current = NSGraphicsContext(cgContext:ctx, flipped:false)
-    if let sym = NSImage(systemSymbolName:"waveform", accessibilityDescription:nil),
-       let img = sym.withSymbolConfiguration(
-           NSImage.SymbolConfiguration(pointSize:s*0.48, weight:.medium)) {
-        NSColor.white.set()
-        img.draw(at:NSPoint(x:(s-img.size.width)/2, y:(s-img.size.height)/2),
-            from:.zero, operation:.sourceOver, fraction:1)
-    }
-    guard let ci = ctx.makeImage() else { return nil }
-    return NSBitmapImageRep(cgImage:ci).representation(using:.png, properties:[:])
-}
-for (n,name) in [(16,"icon_16x16"),(32,"icon_16x16@2x"),(32,"icon_32x32"),
-    (64,"icon_32x32@2x"),(128,"icon_128x128"),(256,"icon_128x128@2x"),
-    (256,"icon_256x256"),(512,"icon_256x256@2x"),(512,"icon_512x512"),(1024,"icon_512x512@2x")] {
-    if let d = px(n) { try? d.write(to:URL(fileURLWithPath:"\(dir)/\(name).png")) }
-}
-SWIFT_END
-        if xcrun swift "$_ICONSCRIPT" "$_ICONSET" 2>/dev/null; then
-            iconutil -c icns "$_ICONSET" \
-                -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns" 2>/dev/null || true
+        _BUILT_APP=$(_find_tauri_app "$SCRIPT_DIR")
+        if [ -z "$_BUILT_APP" ] || [ ! -d "$_BUILT_APP" ]; then
+            printf '  \033[31m✗\033[0m  Tauri did not produce a macOS app bundle\n'
+            osascript -e 'display dialog "Tauri completed without producing Quoth.app. See ~/.local/share/quoth/install.log for details." with title "Quoth" buttons {"OK"} default button "OK" with icon caution' 2>/dev/null || true
+            exit 1
         fi
-        rm -f "$_ICONSCRIPT"
-        rm -rf "$_ICONTMP"
-        unspin
-        step "App icon generated"
+
+        # Replace the old bundle only after a successful build.
+        rm -rf "$APP_BUNDLE"
+        mkdir -p "$HOME/Applications"
+        cp -R "$_BUILT_APP" "$APP_BUNDLE"
+        if [ ! -x "$APP_BINARY" ] && [ -x "$APP_BUNDLE/Contents/MacOS/quoth" ]; then
+            mv "$APP_BUNDLE/Contents/MacOS/quoth" "$APP_BINARY"
+        fi
+        if [ ! -x "$APP_BINARY" ]; then
+            printf '  \033[31m✗\033[0m  The Tauri bundle has no Quoth executable\n'
+            exit 1
+        fi
+
+        # Keep the Python MLX helper runtime beside the app as well as in
+        # ~/.local/bin, so first-launch deployment remains self-contained.
+        mkdir -p "$APP_BUNDLE/Contents/Resources"
+        for f in speak.sh normalize.py tts_server.py stt_server.py stt_clean.py install-local.sh; do
+            cp -f "$SCRIPT_DIR/$f" "$APP_BUNDLE/Contents/Resources/$f"
+        done
+        chmod +x "$APP_BUNDLE/Contents/Resources/speak.sh" \
+                 "$APP_BUNDLE/Contents/Resources/install-local.sh"
+        if [ -f "$INSTALL_DIR/quoth-audio" ]; then
+            cp -f "$INSTALL_DIR/quoth-audio" "$APP_BUNDLE/Contents/Resources/quoth-audio"
+        elif [ -f "$SCRIPT_DIR/quoth-audio" ]; then
+            cp -f "$SCRIPT_DIR/quoth-audio" "$APP_BUNDLE/Contents/Resources/quoth-audio"
+        elif [ -f "$SCRIPT_DIR/quoth-audio.swift" ]; then
+            xcrun swiftc "$SCRIPT_DIR/quoth-audio.swift" \
+                -o "$APP_BUNDLE/Contents/Resources/quoth-audio" -O 2>>"$_LOG_FILE" || true
+        fi
+        if [ -f "$APP_BUNDLE/Contents/Resources/quoth-audio" ]; then
+            chmod +x "$APP_BUNDLE/Contents/Resources/quoth-audio"
+        fi
+        step "App built and installed"
+
+        # Patch Tauri's plist instead of replacing it, preserving its metadata.
+        _set_plist "$APP_BUNDLE/Contents/Info.plist" CFBundleExecutable string Quoth
+        _set_plist "$APP_BUNDLE/Contents/Info.plist" CFBundleIdentifier string com.quoth.app
+        _set_plist "$APP_BUNDLE/Contents/Info.plist" CFBundleName string Quoth
+        _set_plist "$APP_BUNDLE/Contents/Info.plist" CFBundleDisplayName string Quoth
+        _set_plist "$APP_BUNDLE/Contents/Info.plist" LSMinimumSystemVersion string 13.0
+        _set_plist "$APP_BUNDLE/Contents/Info.plist" LSUIElement bool true
+        _set_plist "$APP_BUNDLE/Contents/Info.plist" NSHighResolutionCapable bool true
+        _set_plist "$APP_BUNDLE/Contents/Info.plist" NSMicrophoneUsageDescription string "Quoth records your voice to transcribe dictation on this Mac."
+        _set_plist "$APP_BUNDLE/Contents/Info.plist" CFBundleIconFile string AppIcon
+
+        # Use the checked-in icon; Tauri may already have bundled its own.
+        if [ -f "$SCRIPT_DIR/AppIcon.icns" ]; then
+            cp -f "$SCRIPT_DIR/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+        fi
+        step "App icon ready"
 
         # ── Stable code signing ──────────────────────────────────
         # Sign with a reusable self-signed identity so macOS keeps the
@@ -609,7 +683,20 @@ SWIFT_END
         # then stops working though System Settings still shows it enabled).
         # The cert + dedicated keychain are created once (first install only).
         SIGN_KEYCHAIN="$HOME/Library/Keychains/quoth-signing.keychain-db"
-        SIGN_KC_PW="quoth-local-signing"
+        # Keep the reusable keychain password outside the public repository.
+        # A local 0600 file preserves the identity across installs; CI/users can
+        # instead provide QUOTH_SIGNING_KEYCHAIN_PASSWORD explicitly.
+        SIGN_KC_PW="${QUOTH_SIGNING_KEYCHAIN_PASSWORD:-}"
+        _SIGN_PW_FILE="$HOME/.config/quoth/signing-keychain-password"
+        if [ -z "$SIGN_KC_PW" ] && [ -f "$_SIGN_PW_FILE" ]; then
+            SIGN_KC_PW=$(cat "$_SIGN_PW_FILE")
+        fi
+        if [ -z "$SIGN_KC_PW" ]; then
+            SIGN_KC_PW=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+            [ -n "$SIGN_KC_PW" ] || SIGN_KC_PW="quoth-$$"
+            umask 077
+            printf '%s\n' "$SIGN_KC_PW" > "$_SIGN_PW_FILE"
+        fi
         SIGN_CN="Quoth Code Signing"
         _cert_created=0
 
@@ -704,7 +791,7 @@ if [ "${settings_result:-}" = "Install" ] && [ "${compile_ok:-1}" -eq 0 ]; then
     osascript -e "display dialog \"$_DONE_MSG\" with title \"Quoth\" buttons {\"Done\"} default button \"Done\" with icon note" 2>/dev/null || true
 elif [ "${settings_result:-}" = "Install" ] && [ "${compile_ok:-1}" -ne 0 ]; then
     printf '\n  \033[32mInstallation complete (without settings app).\033[0m\n\n'
-    result=$(osascript -e 'button returned of (display dialog "Quoth is installed, but the menu bar app could not be compiled.\n\nYou can still use Quoth by assigning a keyboard shortcut:\n\n1. System Settings will open\n2. Go to Keyboard Shortcuts → Services → Text\n3. Find \"Speak Selection\" and assign a shortcut\n\nSuggested: ⌃⌥S (Control+Option+S)\n\nTo get the menu bar app, update Xcode Command Line Tools and re-run the installer." with title "Quoth" buttons {"Done", "Open System Settings"} default button "Open System Settings" with icon caution)' 2>/dev/null || true)
+    result=$(osascript -e 'button returned of (display dialog "Quoth is installed, but the menu bar app could not be built.\n\nYou can still use Quoth by assigning a keyboard shortcut:\n\n1. System Settings will open\n2. Go to Keyboard Shortcuts → Services → Text\n3. Find \"Speak Selection\" and assign a shortcut\n\nSuggested: ⌃⌥S (Control+Option+S)\n\nTo get the menu bar app, install Node.js, Rust, and the Tauri v2 CLI, then re-run the installer." with title "Quoth" buttons {"Done", "Open System Settings"} default button "Open System Settings" with icon caution)' 2>/dev/null || true)
     if [ "${result:-}" = "Open System Settings" ]; then
         open "x-apple.systempreferences:com.apple.preference.keyboard?Shortcuts"
     fi

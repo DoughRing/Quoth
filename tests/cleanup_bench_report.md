@@ -1,12 +1,20 @@
 # Quoth local cleanup-model benchmark
 
-Head-to-head benchmark of small MLX LLMs for Quoth's two text-cleanup jobs:
-(A) TTS cleanup (`llm_clean.py`) and (B) dictation cleanup.
+Head-to-head benchmark of small, on-device MLX LLMs for Quoth's local
+text-cleanup jobs: (A) the legacy local-only TTS cleanup (`llm_clean.py`) and
+(B) dictation cleanup. The TTS cleanup pass was later removed from the app;
+this report is retained as benchmark history. Dictation cleanup remains
+local-only. The report predates the Rust/Tauri rewrite; Python remains the
+MLX inference and text-processing runtime boundary.
+
+The current `tests/cleanup_bench.py` benchmarks dictation cleanup by default.
+Use `--include-tts` to run the historical TTS fixtures embedded in the script;
+the removed `llm_clean.py` module is not required for either mode.
 
 ## Hardware and software
 
 - Apple M5, 24 GB unified memory, macOS 26.6.2 (25G83)
-- Python 3.12.16 (Quoth venv `/Users/daniel/.local/share/quoth/venv/bin/python3`)
+- Python 3.12.16 (Quoth venv `~/.local/share/quoth/venv/bin/python3`)
 - `mlx-lm` 0.31.3, `mlx` 0.31.2, `transformers` 5.12.1, `huggingface_hub` 1.20.1
 - All models loaded once per process, one untimed warm-up generation, then all 20 cases at
   `temperature = 0` (greedy). TTS prompt copied verbatim from `llm_clean.py`; dictation prompt below.

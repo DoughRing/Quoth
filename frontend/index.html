@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f5f3ef" />
+    <title>Quoth · Dictation</title>
+  </head>
+  <body>
+    <main class="app-shell">
+      <section id="dictation-panel" class="dictation-panel" aria-labelledby="panel-title">
+        <header class="panel-header">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 32 32" fill="none">
+                <path d="M7 16h3m4-7v14m5-11v8m5-5v4" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" />
+              </svg>
+            </span>
+            <div class="brand-copy">
+              <p class="eyebrow">Local dictation</p>
+              <h1 id="panel-title">Quoth</h1>
+            </div>
+          </div>
+          <button id="settings-button" class="icon-button" type="button" aria-label="Open dictation settings" title="Settings">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 15.25a3.25 3.25 0 1 0 0-6.5 3.25 3.25 0 0 0 0 6.5Z" stroke="currentColor" stroke-width="1.7" />
+              <path d="M19.4 13.5a7.7 7.7 0 0 0 .05-3l2-1.55-2-3.46-2.35.94a7.7 7.7 0 0 0-2.6-1.5L14.2 2h-4l-.35 2.43a7.7 7.7 0 0 0-2.6 1.5l-2.35-.94-2 3.46 2 1.55a7.7 7.7 0 0 0-.05 3l-2 1.55 2 3.46 2.35-.94a7.7 7.7 0 0 0 2.6 1.5l.35 2.43h4l.35-2.43a7.7 7.7 0 0 0 2.6-1.5l2.35.94 2-3.46-2-1.55Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </header>
+
+        <div class="status-bar">
+          <div class="status-copy">
+            <span id="status-indicator" class="status-indicator" data-tone="neutral" aria-hidden="true"></span>
+            <p id="status" class="status-text" role="status" aria-live="polite">Ready to dictate.</p>
+          </div>
+          <span id="recording-timer" class="recording-timer" hidden>00:00</span>
+        </div>
+
+        <div class="transcript-field">
+          <div class="field-heading">
+            <label for="transcript">Transcript</label>
+            <span class="field-note">Edit before sending</span>
+          </div>
+          <textarea
+            id="transcript"
+            rows="8"
+            spellcheck="true"
+            aria-describedby="transcript-help"
+            placeholder="Hold Option + Shift + ' or select Record to begin…"
+          ></textarea>
+          <div class="transcript-meta" id="transcript-help">
+            <span id="character-count">0 characters</span>
+            <span>Your words stay on this Mac</span>
+          </div>
+        </div>
+
+        <div class="actions" role="group" aria-label="Dictation actions">
+          <button id="record-button" class="button button-primary" type="button" aria-pressed="false">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="1.8" />
+              <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3m-3 0h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+            <span id="record-label">Record</span>
+          </button>
+          <button id="clean-button" class="button button-secondary" type="button">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="m12 3 1.4 4.1L17.5 8.5l-4.1 1.4L12 14l-1.4-4.1-4.1-1.4 4.1-1.4L12 3Zm6 10 .8 2.2L21 16l-2.2.8L18 19l-.8-2.2L15 16l2.2-.8L18 13ZM6 14l.8 2.2L9 17l-2.2.8L6 20l-.8-2.2L3 17l2.2-.8L6 14Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+            </svg>
+            Clean Up
+          </button>
+          <button id="paste-button" class="button button-secondary" type="button">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 3v12m-4-4 4 4 4-4M5 15v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            Paste
+          </button>
+          <button id="copy-button" class="button button-secondary" type="button">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="8" y="8" width="11" height="12" rx="2" stroke="currentColor" stroke-width="1.7" />
+              <path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+            </svg>
+            Copy &amp; Close
+          </button>
+          <button id="clear-button" class="button button-quiet" type="button">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13M10 11v5m4-5v5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            Clear
+          </button>
+          <button id="cancel-button" class="button button-quiet" type="button">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+            Cancel
+          </button>
+        </div>
+
+        <p class="shortcut-hint">
+          <span>Keyboard</span>
+          <kbd>⏎</kbd> paste
+          <span aria-hidden="true">·</span>
+          <kbd>⇧⏎</kbd> new line
+          <span aria-hidden="true">·</span>
+          <kbd>⌥⏎</kbd> copy &amp; close
+        </p>
+      </section>
+    </main>
+
+    <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
+      <form id="settings-form" class="settings-form">
+        <div class="settings-header">
+          <div>
+            <p class="eyebrow">Preferences</p>
+            <h2 id="settings-title">Dictation settings</h2>
+          </div>
+          <button id="settings-close-button" class="icon-button" type="button" aria-label="Close settings">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+        <div class="settings-body">
+          <div class="field">
+            <label for="setting-model">Transcription model</label>
+            <select id="setting-model">
+              <option value="parakeet-v3">Parakeet TDT 0.6B v3 · quality first</option>
+              <option value="parakeet-v2">Parakeet v2 · English</option>
+              <option value="whisper-large-v3">Whisper large-v3 · multilingual</option>
+              <option value="whisper-large-v3-turbo">Whisper large-v3-turbo · multilingual</option>
+            </select>
+            <p class="field-hint">Models download on demand and run locally.</p>
+          </div>
+          <div class="field">
+            <label for="setting-language">Language hint</label>
+            <select id="setting-language">
+              <option value="en">English</option>
+              <option value="fr">French</option>
+              <option value="de">German</option>
+              <option value="es">Spanish</option>
+              <option value="it">Italian</option>
+              <option value="pt">Portuguese</option>
+              <option value="nl">Dutch</option>
+              <option value="ja">Japanese</option>
+              <option value="zh">Chinese</option>
+            </select>
+          </div>
+          <fieldset class="toggle-group">
+            <legend>Cleanup</legend>
+            <label class="toggle-row" for="setting-clean-fillers">
+              <span class="toggle-copy">
+                <strong>Deterministic cleanup</strong>
+                <small>Remove fillers, stutters, and repeated words.</small>
+              </span>
+              <input id="setting-clean-fillers" type="checkbox" role="switch" />
+            </label>
+          </fieldset>
+          <div class="field">
+            <label for="setting-hotkey">Dictation hotkey</label>
+            <input id="setting-hotkey" type="text" autocomplete="off" spellcheck="false" aria-describedby="hotkey-hint" />
+            <p id="hotkey-hint" class="field-hint">Hold to record and release to stop. Use names like Option + Shift + '.</p>
+          </div>
+          <p id="settings-status" class="settings-status" role="status" aria-live="polite"></p>
+        </div>
+        <div class="settings-footer">
+          <button id="settings-cancel-button" class="button button-quiet" type="button">Cancel</button>
+          <button id="settings-save-button" class="button button-primary" type="submit">Save settings</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

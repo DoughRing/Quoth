@@ -4,26 +4,26 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Quoth - Local Text-to-Speech and Dictation for macOS</title>
-  <meta name="description" content="Select text in any app, press Option+Shift+/, hear it read aloud. A local-only macOS menu bar app: Kokoro text-to-speech and Parakeet/Whisper dictation, entirely on your Mac.">
-  <meta name="keywords" content="text to speech, dictation, speech to text, macOS, TTS, STT, Kokoro, Parakeet, Whisper, mlx-audio, menu bar app, read aloud, accessibility, speak selected text, offline TTS, local transcription, Apple Silicon">
-  <meta name="author" content="Stefano Martiniani">
+  <meta name="description" content="Select text in any app, press Option+Shift+/, hear it read aloud. A provider-neutral macOS menu bar app with a Rust/Tauri rewrite: default local Kokoro TTS, optional local/HTTP API providers, and Parakeet/Whisper dictation. API providers may require network access and securely stored credentials.">
+  <meta name="keywords" content="text to speech, dictation, speech to text, macOS, TTS, STT, Kokoro, Parakeet, Whisper, mlx-audio, Rust, Tauri, zyphra-textnorm, Misaki, provider-neutral, HTTP API, secure credentials, menu bar app, read aloud, accessibility, speak selected text, offline TTS, local transcription, Apple Silicon">
+  <meta name="author" content="DoughRing; upstream Speak11 by Stefano Martiniani">
 
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='28' fill='%232678F5'/%3E%3Cg transform='translate(64,64)' stroke='white' stroke-width='5' stroke-linecap='round' fill='none'%3E%3Cline x1='0' y1='-18' x2='0' y2='18'/%3E%3Cline x1='-12' y1='-12' x2='-12' y2='12'/%3E%3Cline x1='12' y1='-12' x2='12' y2='12'/%3E%3Cline x1='-24' y1='-24' x2='-24' y2='24'/%3E%3Cline x1='24' y1='-24' x2='24' y2='24'/%3E%3Cline x1='-36' y1='-10' x2='-36' y2='10'/%3E%3Cline x1='36' y1='-10' x2='36' y2='10'/%3E%3C/g%3E%3C/svg%3E">
 
   <!-- Open Graph -->
   <meta property="og:title" content="Quoth - Local Text-to-Speech and Dictation for macOS">
-  <meta property="og:description" content="Select text in any app, press Option+Shift+/, hear it read aloud. Local TTS and dictation for macOS.">
+  <meta property="og:description" content="Select text in any app, press Option+Shift+/, hear it read aloud. Provider-neutral TTS with default local Kokoro and dictation for macOS.">
   <meta property="og:type" content="website">
-  <meta property="og:url" content="https://doughring.github.io/quoth/">
-  <meta property="og:image" content="https://doughring.github.io/quoth/social-card.png">
+  <meta property="og:url" content="https://doughring.github.io/Quoth/">
+  <meta property="og:image" content="https://doughring.github.io/Quoth/social-card.png">
   <meta property="og:image:width" content="2400">
   <meta property="og:image:height" content="1260">
 
   <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Quoth - Local Text-to-Speech and Dictation for macOS">
-  <meta name="twitter:description" content="Select text in any app, press Option+Shift+/, hear it read aloud. Local TTS and dictation for macOS.">
-  <meta name="twitter:image" content="https://doughring.github.io/quoth/social-card.png">
+  <meta name="twitter:description" content="Select text in any app, press Option+Shift+/, hear it read aloud. Provider-neutral TTS with default local Kokoro and dictation for macOS.">
+  <meta name="twitter:image" content="https://doughring.github.io/Quoth/social-card.png">
 
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -193,14 +193,14 @@
       <h1>Quoth</h1>
       <p class="tagline">
         Select text in any app, press <span class="hotkey">&#x2325;&#x21E7;/</span>, hear it read aloud.<br>
-        Local TTS via <a href="https://github.com/Blaizzy/mlx-audio">Kokoro</a> + local dictation via Parakeet/Whisper.<br>
-        Runs in your menu bar.
+        Provider-neutral TTS with local <a href="https://github.com/Blaizzy/mlx-audio">Kokoro</a> by default + local dictation via Parakeet/Whisper.<br>
+        Rust/Tauri rewrite · runs in your menu bar.
       </p>
       <div class="buttons">
-        <a href="https://github.com/DoughRing/quoth/releases/latest/download/quoth.dmg" class="cta" id="dl">Download</a>
-        <a href="https://github.com/DoughRing/quoth" class="secondary">View on GitHub</a>
+        <a href="https://github.com/DoughRing/Quoth/releases/latest/download/quoth.dmg" class="cta" id="dl">Download</a>
+        <a href="https://github.com/DoughRing/Quoth" class="secondary">View on GitHub</a>
       </div>
-      <p class="prereq">Requires macOS 13+ and Apple Silicon. Free and entirely local — no account needed.</p>
+      <p class="prereq">Requires macOS 13+ and Apple Silicon. Free with local providers — no account needed for Kokoro or dictation. Optional HTTP API providers may require network access and securely stored credentials. One-time model downloads and update checks use the network.</p>
     </div>
   </section>
 
@@ -214,14 +214,14 @@
         <line x1="19" y1="18" x2="24" y2="18" stroke="#1d1d1f" stroke-width="1.5" stroke-linecap="round"/>
       </svg>
       <h3>One hotkey, any app</h3>
-      <p>Works in browsers, editors, Electron apps, anything. The hotkey is system-level, so no app can block it.</p>
+      <p>Works in browsers, editors, Electron apps, anything. The default hotkey is system-level, so no app can block it. Customize shortcuts in the Hotkeys… settings.</p>
     </div>
     <div class="feature">
       <svg class="feature-icon" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
         <path d="M16 4v24M10 8v16M22 8v16M4 12v8M28 12v8" stroke="#1d1d1f" stroke-width="1.5" stroke-linecap="round"/>
       </svg>
-      <h3>Pick a voice</h3>
-      <p>12 Kokoro voices built in, plus a Voice Mixer to blend any of them into your own voice.</p>
+      <h3>Provider-neutral TTS</h3>
+      <p>Kokoro is the default local provider, with 12 built-in voices and a Voice Mixer. Optional local and HTTP API providers plug into the same pipeline. Preprocessing is provider-independent; API providers may require network access and securely stored credentials.</p>
     </div>
     <div class="feature">
       <svg class="feature-icon" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -232,24 +232,24 @@
         <line x1="26" y1="6" x2="26" y2="26" stroke="#1d1d1f" stroke-width="1.5" stroke-linecap="round"/>
         <circle cx="26" cy="17" r="3" fill="#1d1d1f"/>
       </svg>
-      <h3>Tune it</h3>
-      <p>Speed, sentence pause, and voice mix, all adjustable from the menu bar. Changes apply instantly.</p>
+      <h3>Organized settings</h3>
+      <p>Top-level Dictation and Text to Speech submenus group controls. Speech Speed and customizable Hotkeys… settings make playback and shortcuts easy to adjust. Changes apply instantly.</p>
     </div>
     <div class="feature">
       <svg class="feature-icon" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
         <rect x="6" y="4" width="20" height="24" rx="2" stroke="#1d1d1f" stroke-width="1.5"/>
         <path d="M12 15l3 3 5-6" stroke="#1d1d1f" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
-      <h3>Reads anything</h3>
-      <p>PDFs, LaTeX, Markdown -- equations, units, Greek letters, and citations are converted to natural spoken language automatically.</p>
+      <h3>Provider-independent preprocessing</h3>
+      <p>Raw text → existing format/domain front end → <a href="https://github.com/Zyphra/zyphra-textnorm">zyphra-textnorm 0.4.3</a> → provider-neutral TTS request → provider/Misaki → audio. normalize.py remains for PDF, LaTeX, Markdown, and scientific compatibility; providers should not double-normalize.</p>
     </div>
     <div class="feature">
       <svg class="feature-icon" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
         <circle cx="16" cy="16" r="12" stroke="#1d1d1f" stroke-width="1.5" fill="none"/>
         <path d="M10 16h4l2-5 4 10 2-5h4" stroke="#1d1d1f" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
       </svg>
-      <h3>Works offline</h3>
-      <p>Local TTS via Kokoro runs entirely on your Mac. No internet, no accounts, no limits. Apple Silicon only.</p>
+      <h3>Local by default</h3>
+      <p>The default Kokoro provider and dictation run entirely on your Mac after one-time model downloads. Optional HTTP API providers may use the network and securely stored credentials. Release/update checks may also use the network. Apple Silicon only.</p>
     </div>
     <div class="feature">
       <svg class="feature-icon" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -257,7 +257,7 @@
         <path d="M8 15a8 8 0 0016 0M16 23v5M11 28h10" stroke="#1d1d1f" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <h3>Dictation, locally</h3>
-      <p>Hold Option+Shift+' to talk, release to stop. Words appear live in an editable panel — paste into the app you were in, or copy. Parakeet and Whisper models, on demand.</p>
+      <p>Open the top-level Dictation submenu or hold Option+Shift+' to talk, release to stop. Existing text is preserved and new dictation is appended in the editable panel. Copy & Close copies the transcript and closes it. Parakeet and Whisper models download on demand the first time they are used.</p>
     </div>
     <div class="feature">
       <svg class="feature-icon" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -272,21 +272,24 @@
       <svg class="feature-icon" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
         <path d="M16 27C10 22.5 5 17.5 5 12.5a5.5 5.5 0 0111 0 5.5 5.5 0 0111 0c0 5-5 10-11 14.5z" stroke="#1d1d1f" stroke-width="1.5" stroke-linejoin="round"/>
       </svg>
-      <h3>Free and open</h3>
-      <p>Released under the Unlicense. Do whatever you want with it.</p>
+      <h3>Rust/Tauri + local Python</h3>
+      <p>The application shell uses Rust/Tauri. Python is retained only for MLX inference and provider-independent text processing. Released under the Unlicense.</p>
     </div>
   </div>
 
   <footer>
-    Created by <a href="https://github.com/smcantab">Stefano Martiniani</a> ·
-    <a href="https://github.com/DoughRing/quoth">GitHub</a> ·
-    macOS 13+ · Apple Silicon
+    Maintained by <a href="https://github.com/DoughRing">DoughRing</a> ·
+    Fork of <a href="https://github.com/smcantab/speak11">Speak11</a> by <a href="https://github.com/smcantab">Stefano Martiniani</a> ·
+    <a href="https://git.dromey.ca/CODE/Quoth">House GitLab</a> ·
+    <a href="https://github.com/DoughRing/Quoth">GitHub</a> ·
+    macOS 13+ · Apple Silicon<br>
+    Third-party preprocessing: <a href="https://github.com/Zyphra/zyphra-textnorm">zyphra-textnorm 0.4.3</a> (MIT AND Apache-2.0 AND Unicode-3.0); distributions must retain upstream LICENSE, NOTICE, and licenses/ texts.
   </footer>
   <script>
     // Resolve versioned download URL on page load; fall back to quoth.dmg href.
     (function() {
       var btn = document.getElementById('dl');
-      fetch('https://api.github.com/repos/DoughRing/quoth/releases/latest')
+      fetch('https://api.github.com/repos/DoughRing/Quoth/releases/latest')
         .then(function(r) { return r.json(); })
         .then(function(data) {
           var asset = (data.assets || []).find(function(a) {

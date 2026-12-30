@@ -29,8 +29,8 @@ CLI (manual testing):
   python3 stt_clean.py clean-fillers "um so the the meeting is at 3"
   python3 stt_clean.py clean-llm "um so the the meeting is at 3"
 
-This module deliberately does NOT import llm_clean.py (that module is for the
-TTS read-aloud pipeline and has a different prompt and guard).
+This module deliberately keeps dictation cleanup separate from the TTS
+read-aloud pipeline, which has a different prompt and guard.
 """
 
 import gc

@@ -1,40 +1,32 @@
 ---
-name: quoth
+name: Quoth
 home: CODE
 status: active
-updated: 2026-12-19
-summary: macOS menu-bar app for local-only Kokoro TTS and Parakeet/Whisper dictation (Apple Silicon), with PDF/LaTeX/Markdown text cleanup, filler removal, and optional dictation LLM cleanup.
+updated: 2026-12-30
+summary: Rust/Tauri macOS menu-bar app for local Kokoro speech and Parakeet/Whisper dictation, with text normalization, customizable hotkeys, and on-device MLX inference.
 uses: []
-repository: git.dromey.ca/CODE/quoth
+repository: git.dromey.ca/CODE/Quoth
 ---
 
-# Quoth — menu-bar text-to-speech reader and dictation
+# Quoth — Rust/Tauri speech and dictation
 
 ## What it is
 
-A macOS (13+) Apple Silicon menu-bar app: select text in any app, press a hotkey, and hear it read aloud via local Kokoro (mlx-audio); hold `⌥⇧'` to dictate locally with Parakeet/Whisper. Entirely local — no cloud TTS, no accounts, no stored credentials. Text copied from PDFs, LaTeX, and Markdown is normalized to natural spoken language before reading. Dictation includes deterministic filler removal plus optional **Dictation AI Cleanup** (a local-LLM pass with a faithfulness guard); TTS has no LLM rewrite pass. Ships as a self-signed DMG with a built-in self-updater.
+A macOS (13+) Apple Silicon menu-bar app for reading selected text aloud and dictating locally. The application is being fully rewritten in Rust/Tauri, with a provider-neutral TTS interface: Kokoro remains the default local provider, and other local models or HTTP APIs can be added without changing the UI or playback pipeline. Python remains the runtime for the pinned MLX inference and text-processing helpers. The app supports PDF/LaTeX/Markdown cleanup, deterministic and optional local-LLM dictation cleanup, customizable global hotkeys, and a self-signed DMG with updates.
 
 ## Where things are
 
-- **Main app (Swift):** `Quoth.swift`
-- **Audio playback helper:** `quoth-audio.swift`
-- **Text normalization (Python):** `normalize.py`
-- **Local TTS server:** `tts_server.py`
-- **Dictation server and cleanup:** `stt_server.py` (persistent STT daemon over a Unix socket), `stt_clean.py` (deterministic filler cleanup, dictation prompt/guard, optional mlx-lm dictation cleanup)
-- **Read-aloud orchestration script:** `speak.sh`
-- **Local TTS/dictation environment installer:** `install-local.sh`
-- **Build and release:** `build-dmg.sh`, `release.sh`, `install.command`, `uninstall.command`
-- **Design principles and change history:** `PRINCIPLES.md`, `CHANGELOG.md`
-- **Tests:** `tests/`
-- **Landing page assets:** `docs/`
+- **Rust/Tauri application:** `src-tauri/` (configuration, hotkeys, transcript state, provider and native app integration)
+- **Frontend:** `frontend/`
+- **Python MLX runtime:** `tts_server.py`, `stt_server.py`, `stt_clean.py`
+- **Text processing and legacy orchestration:** `normalize.py`, `speak.sh`, `quoth-audio.swift`
+- **Local environment and packaging:** `install-local.sh`, `install.command`, `build-dmg.sh`, `release.sh`, `uninstall.command`
+- **Design and migration records:** `PRINCIPLES.md`, `PLAN.md`, `RUST_MIGRATION.md`, `CHANGELOG.md`
+- **Tests and benchmarks:** `tests/`, `src-tauri/tests/`
+- **Landing page:** `docs/`
 
 ## Status
 
-Active development. In the current Unreleased work (2026-12-19):
+Active Rust/Tauri rewrite with native tray menus, global hotkeys, microphone/STT dictation, provider-neutral TTS, and frontend event wiring. The Swift implementation remains a behavioral reference.
 
-- **Cloud TTS and the TTS LLM rewrite pass are removed.** Quoth is local-only: Kokoro via mlx-audio on Apple Silicon, installed from the menu (**Install Local TTS…**) if missing; no engine selector, no credentials, no custom voices.
-- **Dictation is landing.** The non-activating editable panel opens from the menu (**Dictate…**) or by holding `⌥⇧'` to talk and releasing to stop; words appear live (confirmed solid, tentative dimmed) and can be edited before Paste (⏎) into the app you were in, Copy (⌥⏎), Clear, or Esc to discard. Transcription is local-only via mlx-audio STT models — Parakeet TDT 0.6B v3 is the default (quality-first), with Whisper large-v3 / large-v3-turbo (multilingual) and Parakeet v2 (English) selectable in the Dictation → Model menu, downloading on demand. Cleanup is deterministic filler removal by default, plus optional Dictation AI Cleanup (local LLM via `mlx-lm`, default `mlx-community/gemma-3-12b-it-qat-4bit`, `STT_AI_CLEANUP` / `STT_CLEANUP_MODEL`) with a faithfulness guard that falls back to the deterministic/raw transcript. Dictation AI Cleanup is the only LLM cleanup pass.
-- **New files:** `stt_server.py` (persistent STT daemon with a bidirectional Unix-socket session — start → audio chunks → partial events → stop → final — the deliberate exception to the one-way data-flow rule) and `stt_clean.py`.
-- **New permission:** Microphone, alongside Accessibility; dictation does not work in secure-input fields.
-
-Next: finish and verify the dictation implementation, then cut a release.
+Next: perform manual macOS GUI, microphone, hotkey, updater, and DMG smoke tests, then cut a release. Voice Mixer remains unavailable in the Rust/Tauri frontend; playback pause currently uses the existing stop/restart path.

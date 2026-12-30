@@ -6,7 +6,7 @@ Unix socket: streaming partial transcripts while the user speaks, one final
 verbatim + filler-cleaned transcript on stop, and optional LLM cleanup of a
 finished transcript.
 
-Two modes (mirrors tts_server.py / llm_server.py):
+Two modes (mirrors tts_server.py):
   Default:   started on-demand; auto-shuts down after idle timeout (600 s,
              override with QUOTH_STT_IDLE_TIMEOUT).
   --managed: started by the Quoth app; no idle timeout, shuts down when the
@@ -64,8 +64,8 @@ Locks:
   llm_lock     serializes LLM cleanup calls only, deliberately separate from
                decode_lock so a multi-second LLM cleanup never blocks partial
                decodes of a new dictation session (MLX handles the two
-               models' eval streams independently, same as tts_server and
-               llm_server running as separate processes).
+               models' eval streams independently, same as the TTS daemon
+               running as a separate process).
 """
 
 import base64
@@ -879,9 +879,8 @@ def idle_watchdog():
 def parent_watchdog():
     """Background thread: shuts down if the parent (Quoth app) dies.
 
-    Mirrors tts_server.py / llm_server.py: in managed mode the daemon is a
-    child of the app; if the app crashes we are reparented to launchd and
-    shut ourselves down.
+    Mirrors tts_server.py: in managed mode the daemon is a child of the app;
+    if the app crashes we are reparented to launchd and shut ourselves down.
     """
     parent_pid = os.getppid()
     if parent_pid <= 1:
