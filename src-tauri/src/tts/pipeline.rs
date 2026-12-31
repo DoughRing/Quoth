@@ -130,11 +130,19 @@ fn is_abbreviation(prefix: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn play_with_afplay(response: &TtsResponse, cancel: &CancellationToken) -> Result<(), TtsError> {
-    use std::process::{Command, Stdio};
+pub(crate) fn play_with_afplay(
+    response: &TtsResponse,
+    cancel: &CancellationToken,
+) -> Result<(), TtsError> {
+    use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
     cancel.check()?;
+    // If Pause was pressed while the provider was synthesizing, do not start
+    // the audio process until Resume. Stop still interrupts this wait.
+    cancel.wait_while_paused();
+    cancel.check()?;
+
     let extension = response
         .format
         .chars()
@@ -161,16 +169,46 @@ fn play_with_afplay(response: &TtsResponse, cancel: &CancellationToken) -> Resul
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
+
+    // afplay has no pause command of its own. Suspending and continuing the
+    // same process keeps its audio position and, importantly, does not cause
+    // the app to synthesize or play the selection again on Resume.
+    fn signal_child(child: &Child, signal: i32) -> Result<(), TtsError> {
+        let result = unsafe { libc::kill(child.id() as i32, signal) };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        // The child may have exited between try_wait and the signal.
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(TtsError::Io(error))
+        }
+    }
+
+    let mut stopped = false;
     let result = loop {
         if cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&path);
             break Err(TtsError::Cancelled);
         }
+
+        if cancel.is_paused() {
+            if !stopped {
+                if let Err(error) = signal_child(&child, libc::SIGSTOP) {
+                    break Err(error);
+                }
+                stopped = true;
+            }
+        } else if stopped {
+            if let Err(error) = signal_child(&child, libc::SIGCONT) {
+                break Err(error);
+            }
+            stopped = false;
+        }
+
         match child.try_wait() {
             Ok(Some(status)) => {
-                let _ = std::fs::remove_file(&path);
                 break if status.success() {
                     Ok(())
                 } else {
@@ -178,18 +216,22 @@ fn play_with_afplay(response: &TtsResponse, cancel: &CancellationToken) -> Resul
                 };
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = std::fs::remove_file(&path);
-                break Err(TtsError::Io(error));
-            }
+            Err(error) => break Err(TtsError::Io(error)),
         }
     };
+
+    // Reap the child on every exit path, including cancellation while stopped.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(path);
     result
 }
 
 #[cfg(not(target_os = "macos"))]
-fn play_with_afplay(_response: &TtsResponse, _cancel: &CancellationToken) -> Result<(), TtsError> {
+pub(crate) fn play_with_afplay(
+    _response: &TtsResponse,
+    _cancel: &CancellationToken,
+) -> Result<(), TtsError> {
     Err(TtsError::Provider(
         "afplay playback is only available on macOS".into(),
     ))

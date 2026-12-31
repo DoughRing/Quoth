@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tauri::menu::{Menu, MenuBuilder, SubmenuBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, Wry};
@@ -68,6 +68,27 @@ struct TtsState {
     active: bool,
     paused: bool,
     installing: bool,
+}
+
+impl TtsState {
+    /// Toggle pause without replacing the request or its generation. In
+    /// particular, Resume must not call `start_read_aloud`: that function copies
+    /// the current selection and starts a new synthesis from the beginning.
+    fn toggle_pause(&mut self) -> Option<bool> {
+        if !self.active {
+            return None;
+        }
+        let paused = !self.paused;
+        self.paused = paused;
+        if let Some(cancel) = &self.cancel {
+            if paused {
+                cancel.pause();
+            } else {
+                cancel.resume();
+            }
+        }
+        Some(paused)
+    }
 }
 
 /// State shared by invoke commands and native menu callbacks.
@@ -975,37 +996,20 @@ fn toggle_pause(app: &AppHandle<Wry>) {
         let Ok(mut tts) = state.tts.lock() else {
             return;
         };
-        if !tts.active {
+        let Some(paused) = tts.toggle_pause() else {
             return;
-        }
-        let paused = tts.paused;
-        if !paused {
-            tts.generation = tts.generation.wrapping_add(1);
-            if let Some(cancel) = tts.cancel.take() {
-                cancel.cancel();
-            }
-            tts.paused = true;
-        }
+        };
         paused
     };
-    if paused {
-        if let Err(error) = start_read_aloud(app) {
-            let _ = app.emit(
-                "tts_status",
-                serde_json::json!({ "active": false, "message": error }),
-            );
-        } else {
-            let _ = app.emit(
-                "tts_status",
-                serde_json::json!({ "active": true, "paused": false, "message": "Resumed reading." }),
-            );
-        }
+    let message = if paused {
+        "Paused reading."
     } else {
-        let _ = app.emit(
-            "tts_status",
-            serde_json::json!({ "active": true, "paused": true, "message": "Paused reading." }),
-        );
-    }
+        "Resumed reading."
+    };
+    let _ = app.emit(
+        "tts_status",
+        serde_json::json!({ "active": true, "paused": paused, "message": message }),
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -1128,69 +1132,7 @@ fn dictation_hotkey_up(app: &AppHandle<Wry>) {
 }
 
 fn play_audio(audio: &TtsAudio, cancel: &CancellationToken) -> Result<(), String> {
-    play_audio_native(audio, cancel)
-}
-
-#[cfg(target_os = "macos")]
-fn play_audio_native(audio: &TtsAudio, cancel: &CancellationToken) -> Result<(), String> {
-    if cancel.is_cancelled() {
-        return Err("cancelled".into());
-    }
-    let extension = audio
-        .format
-        .chars()
-        .take_while(|character| character.is_ascii_alphanumeric())
-        .collect::<String>();
-    let extension = if extension.is_empty() {
-        "audio"
-    } else {
-        &extension
-    };
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "quoth-tts-{}-{nonce}.{extension}",
-        std::process::id()
-    ));
-    std::fs::write(&path, audio.bytes()).map_err(|error| error.to_string())?;
-    let mut child = Command::new("afplay")
-        .arg(&path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|error| format!("could not start audio playback: {error}"))?;
-    let result = loop {
-        if cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            break Err("cancelled".to_string());
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                break if status.success() {
-                    Ok(())
-                } else {
-                    Err(format!("afplay exited with {status}"))
-                };
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(format!("audio playback failed: {error}"));
-            }
-        }
-    };
-    let _ = std::fs::remove_file(path);
-    result
-}
-
-#[cfg(not(target_os = "macos"))]
-fn play_audio_native(_audio: &TtsAudio, _cancel: &CancellationToken) -> Result<(), String> {
-    Err("native audio playback is only available on macOS".into())
+    crate::tts::pipeline::play_with_afplay(audio, cancel).map_err(|error| error.to_string())
 }
 
 fn copy_selection() -> Result<String, String> {
@@ -1294,4 +1236,41 @@ fn tray_icon() -> tauri::image::Image<'static> {
         }
     }
     tauri::image::Image::new_owned(rgba, 32, 32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_resume_keeps_the_same_request_and_generation() {
+        let cancel = CancellationToken::new();
+        let mut state = TtsState {
+            cancel: Some(cancel.clone()),
+            generation: 42,
+            active: true,
+            ..TtsState::default()
+        };
+
+        assert_eq!(state.toggle_pause(), Some(true));
+        assert!(state.paused);
+        assert!(cancel.is_paused());
+        assert!(!cancel.is_cancelled());
+        assert!(state.active);
+        assert_eq!(state.generation, 42);
+
+        assert_eq!(state.toggle_pause(), Some(false));
+        assert!(!state.paused);
+        assert!(!cancel.is_paused());
+        assert!(!cancel.is_cancelled());
+        assert!(state.active);
+        assert_eq!(state.generation, 42);
+    }
+
+    #[test]
+    fn pause_is_ignored_when_nothing_is_active() {
+        let mut state = TtsState::default();
+        assert_eq!(state.toggle_pause(), None);
+        assert!(!state.paused);
+    }
 }

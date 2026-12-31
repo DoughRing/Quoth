@@ -29,6 +29,8 @@
 
 ### Bug fixes
 
+- **Pause/resume no longer restarts read-aloud.** The Rust app keeps the original synthesis request and audio process alive across pause/resume, so Resume continues at the saved playback position instead of copying the selection and synthesizing from the beginning again.
+
 - **Cold-start local TTS no longer runs Kokoro unpatched.** When the TTS daemon was unavailable, `speak.sh` fell back to `python -m mlx_audio.tts.generate`, which bypassed both of the daemon's Kokoro patches. On that path the iSTFTNet `SineGen` crash was live again (and because only a *first*-sentence failure raises a dialog, every later sentence was dropped in silence), and **Voice Mixer blend specs failed outright** — mlx-audio tried to load a voice file literally named `am_eric:0.6.safetensors`. The fallback now goes through a new `tts_server.py --oneshot` mode, so it applies exactly the same patches as the daemon.
 
 - **Normalization and transport hardening** — isolated Markdown/LaTeX selections are detected reliably, technical tokens and ordinary numbers survive citation cleanup, repeated normalization is stable, JSON control characters and multiline sentence transport are preserved, and generated audio segments retain a short pause.

@@ -34,16 +34,22 @@ pub const HTTP_PROVIDER: &str = "http";
 pub const DEFAULT_TTS_API_KEY_ENV: &str = "QUOTH_TTS_API_KEY";
 pub const DEFAULT_HTTP_TTS_ENDPOINT: &str = "http://127.0.0.1:8080/v1/audio/speech";
 
-/// A small, cloneable cancellation flag shared by the pipeline and providers.
+/// A small, cloneable request-control flag shared by the pipeline and providers.
+///
+/// Cancellation ends the request. Pausing is deliberately separate: pausing
+/// must not cancel synthesis or playback, because resuming continues the same
+/// request at the saved audio position.
 #[derive(Clone, Debug)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
 }
 
 impl CancellationToken {
     pub fn new() -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -53,6 +59,27 @@ impl CancellationToken {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::Release);
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::Release);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    /// Wait for a paused request to resume, while still allowing Stop to
+    /// interrupt the wait. This is used before starting a new audio process so
+    /// a pause requested during synthesis does not briefly play audio.
+    pub fn wait_while_paused(&self) {
+        while self.is_paused() && !self.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     pub fn check(&self) -> Result<(), TtsError> {
@@ -1259,6 +1286,21 @@ mod tests {
             .synthesize(Some("mock"), &TtsRequest::from_text("hello"), &cancel)
             .unwrap_err();
         assert!(matches!(error, TtsError::Cancelled));
+    }
+
+    #[test]
+    fn pause_and_resume_do_not_cancel_the_request() {
+        let cancel = CancellationToken::new();
+        cancel.pause();
+        assert!(cancel.is_paused());
+        assert!(cancel.check().is_ok());
+
+        cancel.resume();
+        assert!(!cancel.is_paused());
+        assert!(cancel.check().is_ok());
+
+        cancel.cancel();
+        assert!(matches!(cancel.check(), Err(TtsError::Cancelled)));
     }
 
     #[test]
