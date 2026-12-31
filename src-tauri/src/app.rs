@@ -10,7 +10,7 @@ use std::io::Write;
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::menu::{CheckMenuItem, Menu, MenuBuilder, MenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuBuilder, MenuItem, Submenu, SubmenuBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, Wry};
 
@@ -605,7 +605,8 @@ fn build_tray_menu(app: &AppHandle<Wry>) -> tauri::Result<Menu<Wry>> {
         .unwrap_or_else(|_| Config::default());
 
     // Keep the two groups visible in the tray menu itself. Disabled header
-    // items provide the section labels without introducing another submenu.
+    // items provide the section labels without adding the outer submenus.
+    // Model, Language, and Speech Speed remain nested selection submenus.
     let mut menu = MenuBuilder::new(app);
     menu = menu.item(&MenuItem::with_id(
         app,
@@ -616,28 +617,33 @@ fn build_tray_menu(app: &AppHandle<Wry>) -> tauri::Result<Menu<Wry>> {
     )?);
     menu = menu.text("dictate", "Dictate…");
 
+    let mut model = SubmenuBuilder::new(app, "Model");
     for &(id, value, label) in STT_MODEL_OPTIONS {
         let item = CheckMenuItem::with_id(
             app,
             id,
-            format!("Model: {label}"),
+            label,
             true,
             config.stt_model.as_str() == value,
             None::<&str>,
         )?;
-        menu = menu.item(&item);
+        model = model.item(&item);
     }
+    menu = menu.item(&model.build()?);
+
+    let mut language = SubmenuBuilder::new(app, "Language");
     for &(id, value, label) in STT_LANGUAGE_OPTIONS {
         let item = CheckMenuItem::with_id(
             app,
             id,
-            format!("Language: {label}"),
+            label,
             true,
             config.stt_language.as_str() == value,
             None::<&str>,
         )?;
-        menu = menu.item(&item);
+        language = language.item(&item);
     }
+    menu = menu.item(&language.build()?);
     let deterministic = CheckMenuItem::with_id(
         app,
         "dictation-cleanup",
@@ -667,17 +673,19 @@ fn build_tray_menu(app: &AppHandle<Wry>) -> tauri::Result<Menu<Wry>> {
     menu = menu
         .text("read-selection", "Read Selection")
         .text("stop-speaking", "Stop Speaking");
+    let mut speed = SubmenuBuilder::new(app, "Speech Speed");
     for &(id, label, value) in SPEECH_SPEED_OPTIONS {
         let item = CheckMenuItem::with_id(
             app,
             id,
-            format!("Speech Speed: {label}"),
+            label,
             true,
             speed_is_selected(config.local_speed, value),
             None::<&str>,
         )?;
-        menu = menu.item(&item);
+        speed = speed.item(&item);
     }
+    menu = menu.item(&speed.build()?);
     menu = menu
         .separator()
         .text("install-local-tts", "Install Local TTS…")
@@ -700,6 +708,30 @@ fn set_menu_item_checked(menu: &Menu<Wry>, id: &str, checked: bool) {
     if let Some(item) = menu.get(id) {
         if let Some(item) = item.as_check_menuitem() {
             let _ = item.set_checked(checked);
+        }
+        return;
+    }
+    if let Ok(items) = menu.items() {
+        for item in items {
+            if let Some(submenu) = item.as_submenu() {
+                set_submenu_item_checked(submenu, id, checked);
+            }
+        }
+    }
+}
+
+fn set_submenu_item_checked(menu: &Submenu<Wry>, id: &str, checked: bool) {
+    if let Some(item) = menu.get(id) {
+        if let Some(item) = item.as_check_menuitem() {
+            let _ = item.set_checked(checked);
+        }
+        return;
+    }
+    if let Ok(items) = menu.items() {
+        for item in items {
+            if let Some(submenu) = item.as_submenu() {
+                set_submenu_item_checked(submenu, id, checked);
+            }
         }
     }
 }

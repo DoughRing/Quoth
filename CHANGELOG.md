@@ -29,7 +29,7 @@
 
 ### Bug fixes
 
-- **Tray menu layout and selection state** — Dictation and Text to Speech controls are grouped directly in the tray menu instead of nested submenus. Speed, model, language, and dictation cleanup selections now use native check items and stay synchronized with saved settings.
+- **Tray menu layout and selection state** — Dictation and Text to Speech controls are grouped directly in the tray menu instead of outer submenus. Model, Language, and Speech Speed remain submenus, and their selections plus dictation cleanup use native check items that stay synchronized with saved settings.
 
 - **Pause/resume no longer restarts read-aloud.** The Rust app keeps the original synthesis request and audio process alive across pause/resume, so Resume continues at the saved playback position instead of copying the selection and synthesizing from the beginning again.
 
