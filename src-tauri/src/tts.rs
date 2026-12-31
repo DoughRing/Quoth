@@ -23,7 +23,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use url::Url;
 
-#[cfg(unix)]
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -33,6 +32,10 @@ pub const KOKORO_PROVIDER: &str = "kokoro";
 pub const HTTP_PROVIDER: &str = "http";
 pub const DEFAULT_TTS_API_KEY_ENV: &str = "QUOTH_TTS_API_KEY";
 pub const DEFAULT_HTTP_TTS_ENDPOINT: &str = "http://127.0.0.1:8080/v1/audio/speech";
+
+fn normalize_provider_id(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
 
 /// A small, cloneable request-control flag shared by the pipeline and providers.
 ///
@@ -316,7 +319,7 @@ impl ProviderRegistry {
         } else {
             config.tts.provider_id.clone()
         };
-        if provider_id.eq_ignore_ascii_case(HTTP_PROVIDER) {
+        if normalize_provider_id(&provider_id) == HTTP_PROVIDER {
             registry.register(HTTP_PROVIDER, HttpProvider::from_app_config(config)?);
         }
         registry.set_default(provider_id);
@@ -338,7 +341,8 @@ impl ProviderRegistry {
     }
 
     pub fn register_arc(&mut self, name: impl Into<String>, provider: Arc<dyn TtsProvider>) {
-        self.providers.insert(name.into(), provider);
+        let name = normalize_provider_id(&name.into());
+        self.providers.insert(name, provider);
     }
 
     pub fn register_boxed(&mut self, name: impl Into<String>, provider: Box<dyn TtsProvider>) {
@@ -346,6 +350,8 @@ impl ProviderRegistry {
     }
 
     pub fn set_default(&mut self, name: impl Into<String>) {
+        // Keep the configured ID for display/API compatibility; lookup keys
+        // are normalized independently in provider() and get().
         self.default = name.into();
     }
 
@@ -354,13 +360,13 @@ impl ProviderRegistry {
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn TtsProvider>> {
-        self.providers.get(name).cloned()
+        self.providers.get(&normalize_provider_id(name)).cloned()
     }
 
     pub fn provider(&self, name: impl AsRef<str>) -> Result<Arc<dyn TtsProvider>, TtsError> {
         let name = name.as_ref();
         self.providers
-            .get(name)
+            .get(&normalize_provider_id(name))
             .cloned()
             .ok_or_else(|| TtsError::UnknownProvider(name.into()))
     }
@@ -453,10 +459,49 @@ impl KokoroProvider {
         &self.config
     }
 
-    fn ensure_daemon(&self) -> Result<(), TtsError> {
+    fn daemon_socket_available(&self) -> bool {
+        #[cfg(unix)]
+        {
+            // A socket file can outlive its daemon. Existence alone is not a
+            // readiness check: connecting also verifies that a daemon is
+            // actually accepting requests.
+            UnixStream::connect(&self.config.socket_path).is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            self.config.socket_path.exists()
+        }
+    }
+
+    fn remove_stale_socket(&self) -> Result<(), TtsError> {
         if self.config.socket_path.exists() {
+            fs::remove_file(&self.config.socket_path).map_err(|error| {
+                TtsError::Provider(format!(
+                    "cannot remove stale daemon socket {}: {error}",
+                    self.config.socket_path.display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn ensure_daemon(&self, cancel: &CancellationToken) -> Result<(), TtsError> {
+        cancel.check()?;
+        if self.daemon_socket_available() {
             return Ok(());
         }
+
+        // Serialize startup and retain the child handle so cancellation and
+        // startup failures can reap it. The second readiness check closes the
+        // race between two callers both observing a stale/missing socket.
+        let mut child_slot = self
+            .daemon_child
+            .lock()
+            .map_err(|_| TtsError::Provider("daemon process lock is poisoned".into()))?;
+        if self.daemon_socket_available() {
+            return Ok(());
+        }
+        self.remove_stale_socket()?;
         if !self.config.start_daemon {
             return Err(TtsError::Provider(format!(
                 "daemon socket {} is unavailable",
@@ -464,73 +509,135 @@ impl KokoroProvider {
             )));
         }
 
-        let child = Command::new(&self.config.python)
-            .arg(&self.config.script)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut child_slot = self
-            .daemon_child
-            .lock()
-            .map_err(|_| TtsError::Provider("daemon process lock is poisoned".into()))?;
-        *child_slot = Some(child);
+        // Reap a child left by an earlier failed request. If it is still
+        // running, wait for it rather than starting a competing daemon.
+        if let Some(child) = child_slot.as_mut() {
+            if child.try_wait()?.is_some() {
+                *child_slot = None;
+            }
+        }
+        if child_slot.is_none() {
+            let child = Command::new(&self.config.python)
+                .arg(&self.config.script)
+                .env("TTS_SOCK", &self.config.socket_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            *child_slot = Some(child);
+        }
 
         let deadline = Instant::now() + self.config.daemon_start_timeout;
-        loop {
-            if self.config.socket_path.exists() {
-                return Ok(());
-            }
+        let result = (|| -> Result<(), TtsError> {
+            loop {
+                cancel.check()?;
+                if self.daemon_socket_available() {
+                    return Ok(());
+                }
 
-            let status = child_slot
-                .as_mut()
-                .expect("daemon child was just installed")
-                .try_wait()?;
-            if let Some(status) = status {
-                // A second daemon can exit successfully because the lock is
-                // already held. Keep waiting for the existing daemon's socket.
-                if !status.success() {
+                let status = child_slot
+                    .as_mut()
+                    .expect("daemon child was installed before waiting")
+                    .try_wait()?;
+                if let Some(status) = status {
+                    // A second daemon can exit successfully because the lock
+                    // is already held. Keep waiting for its socket, but surface
+                    // a real startup failure immediately.
+                    if !status.success() {
+                        return Err(TtsError::Provider(format!(
+                            "tts_server.py exited with {status}"
+                        )));
+                    }
+                }
+
+                if Instant::now() >= deadline {
                     return Err(TtsError::Provider(format!(
-                        "tts_server.py exited with {status}"
+                        "timed out waiting for Kokoro daemon socket {}",
+                        self.config.socket_path.display()
                     )));
                 }
+                std::thread::sleep(Duration::from_millis(50));
             }
+        })();
 
-            if Instant::now() >= deadline {
-                if let Some(child) = child_slot.as_mut() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                return Err(TtsError::Provider(format!(
-                    "timed out waiting for Kokoro daemon socket {}",
-                    self.config.socket_path.display()
-                )));
+        if result.is_err() {
+            if let Some(child) = child_slot.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
             }
-            std::thread::sleep(Duration::from_millis(50));
+            *child_slot = None;
         }
+        result
     }
 
     #[cfg(unix)]
-    fn request_daemon(&self, request: &Value) -> Result<TtsAudio, TtsError> {
+    fn request_daemon(
+        &self,
+        request: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<TtsAudio, TtsError> {
+        cancel.check()?;
         let mut stream = UnixStream::connect(&self.config.socket_path)?;
-        stream.set_read_timeout(Some(self.config.timeout))?;
-        stream.set_write_timeout(Some(self.config.timeout))?;
+        // Short socket timeouts let Stop interrupt a blocking read/write. The
+        // configured timeout remains the overall request deadline.
+        let poll_interval = Duration::from_millis(100);
+        stream.set_read_timeout(Some(poll_interval))?;
+        stream.set_write_timeout(Some(poll_interval))?;
+        let deadline = Instant::now() + self.config.timeout;
 
         let mut encoded =
             serde_json::to_vec(request).map_err(|error| TtsError::Protocol(error.to_string()))?;
         encoded.push(b'\n');
-        stream.write_all(&encoded)?;
+        let mut written = 0;
+        while written < encoded.len() {
+            cancel.check()?;
+            if Instant::now() >= deadline {
+                return Err(TtsError::Provider(
+                    "timed out writing Kokoro request".into(),
+                ));
+            }
+            match stream.write(&encoded[written..]) {
+                Ok(0) => {
+                    return Err(TtsError::Protocol(
+                        "daemon closed the connection while writing request".into(),
+                    ))
+                }
+                Ok(count) => written += count,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => return Err(TtsError::Io(error)),
+            }
+        }
 
         let mut response_bytes = Vec::new();
         let mut buffer = [0_u8; 4096];
         loop {
-            let count = stream.read(&mut buffer)?;
-            if count == 0 {
-                break;
+            cancel.check()?;
+            if Instant::now() >= deadline {
+                return Err(TtsError::Provider(
+                    "timed out reading Kokoro response".into(),
+                ));
             }
-            response_bytes.extend_from_slice(&buffer[..count]);
-            if response_bytes.contains(&b'\n') || response_bytes.len() > 1024 * 1024 {
-                break;
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    response_bytes.extend_from_slice(&buffer[..count]);
+                    if response_bytes.len() > 1024 * 1024 {
+                        return Err(TtsError::Protocol("daemon response exceeded 1 MiB".into()));
+                    }
+                    if response_bytes.contains(&b'\n') {
+                        break;
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => return Err(TtsError::Io(error)),
             }
         }
 
@@ -552,16 +659,28 @@ impl KokoroProvider {
         let audio_path = response.audio_file.ok_or_else(|| {
             TtsError::Protocol("daemon response did not include audio_file".into())
         })?;
-        let bytes = fs::read(&audio_path)
-            .map_err(|error| TtsError::Provider(format!("cannot read {audio_path}: {error}")))?;
-        if bytes.is_empty() {
-            return Err(TtsError::EmptyAudio);
-        }
-        Ok(TtsAudio::wav(bytes))
+        let result = (|| -> Result<TtsAudio, TtsError> {
+            let bytes = fs::read(&audio_path).map_err(|error| {
+                TtsError::Provider(format!("cannot read {audio_path}: {error}"))
+            })?;
+            if bytes.is_empty() {
+                return Err(TtsError::EmptyAudio);
+            }
+            Ok(TtsAudio::wav(bytes))
+        })();
+        // The Python daemon cannot delete the file immediately after sendall:
+        // the Rust reader may not have opened it yet. The reader owns cleanup
+        // on both success and failure.
+        cleanup_daemon_audio(&audio_path);
+        result
     }
 
     #[cfg(not(unix))]
-    fn request_daemon(&self, _request: &Value) -> Result<TtsAudio, TtsError> {
+    fn request_daemon(
+        &self,
+        _request: &Value,
+        _cancel: &CancellationToken,
+    ) -> Result<TtsAudio, TtsError> {
         Err(TtsError::Provider(
             "Unix-socket transport is unavailable on this platform".into(),
         ))
@@ -573,9 +692,10 @@ impl KokoroProvider {
         voice: &str,
         speed: &str,
         lang_code: &str,
+        cancel: &CancellationToken,
     ) -> Result<TtsAudio, TtsError> {
         let output_path = temporary_audio_path();
-        let result = (|| {
+        let result = (|| -> Result<TtsAudio, TtsError> {
             let mut child = Command::new(&self.config.python)
                 .arg(&self.config.script)
                 .arg("--oneshot")
@@ -588,17 +708,53 @@ impl KokoroProvider {
                 .arg("--out")
                 .arg(&output_path)
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+                .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(request.text.as_bytes())?;
-            }
-            let output = child.wait_with_output()?;
-            if !output.status.success() {
-                let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+
+            // Drain stdin/stderr on their own threads while polling the child.
+            // This keeps a large request or a verbose failure from filling a
+            // pipe and makes cancellation able to kill and reap the process.
+            let text = request.text.clone();
+            let stdin = child.stdin.take();
+            let writer = std::thread::spawn(move || {
+                if let Some(mut stdin) = stdin {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+            });
+            let stderr = child.stderr.take();
+            let reader = std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut stderr) = stderr {
+                    let _ = stderr.read_to_end(&mut bytes);
+                }
+                bytes
+            });
+
+            let status_result = loop {
+                if cancel.is_cancelled() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(TtsError::Cancelled);
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(TtsError::Io(error));
+                    }
+                }
+            };
+            let _ = writer.join();
+            let stderr = reader.join().unwrap_or_default();
+            let status = status_result?;
+            cancel.check()?;
+            if !status.success() {
+                let detail = String::from_utf8_lossy(&stderr).trim().to_owned();
                 let message = if detail.is_empty() {
-                    format!("tts_server.py --oneshot exited with {}", output.status)
+                    format!("tts_server.py --oneshot exited with {status}")
                 } else {
                     detail
                 };
@@ -648,8 +804,8 @@ impl TtsProvider for KokoroProvider {
         });
 
         let daemon_result = if self.config.socket_path.exists() || self.config.start_daemon {
-            self.ensure_daemon()
-                .and_then(|()| self.request_daemon(&daemon_request))
+            self.ensure_daemon(cancel)
+                .and_then(|()| self.request_daemon(&daemon_request, cancel))
         } else {
             Err(TtsError::Provider(
                 "daemon socket is unavailable and automatic startup is disabled".into(),
@@ -660,12 +816,17 @@ impl TtsProvider for KokoroProvider {
         match daemon_result {
             Ok(audio) => Ok(audio),
             Err(daemon_error) => {
-                self.oneshot(request, &voice, &speed, &lang_code)
-                    .map_err(|oneshot_error| {
+                if matches!(&daemon_error, TtsError::Cancelled) {
+                    return Err(TtsError::Cancelled);
+                }
+                match self.oneshot(request, &voice, &speed, &lang_code, cancel) {
+                    Err(TtsError::Cancelled) => Err(TtsError::Cancelled),
+                    result => result.map_err(|oneshot_error| {
                         TtsError::Provider(format!(
                             "daemon: {daemon_error}; one-shot: {oneshot_error}"
                         ))
-                    })
+                    }),
+                }
             }
         }
     }
@@ -892,18 +1053,47 @@ impl HttpProvider {
         }
 
         let payload = self.payload(request);
-        let mut builder = self.client.post(&self.settings.endpoint).json(&payload);
-        if let Some(credential) = credential {
-            builder = builder.bearer_auth(credential);
-        }
-        let response = builder.send()?;
-        let status = response.status();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let body = response.bytes()?.to_vec();
+        let client = self.client.clone();
+        let endpoint = self.settings.endpoint.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        // reqwest's blocking API cannot be cancelled in place. Run the request
+        // on a worker and poll its result so Stop returns promptly even when a
+        // server is slow; the configured HTTP timeout still bounds the worker.
+        std::thread::spawn(move || {
+            let result =
+                (|| -> Result<(reqwest::StatusCode, Option<String>, Vec<u8>), TtsError> {
+                    let mut builder = client.post(endpoint).json(&payload);
+                    if let Some(credential) = credential {
+                        builder = builder.bearer_auth(credential);
+                    }
+                    let response = builder.send()?;
+                    let status = response.status();
+                    let content_type = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    let body = response.bytes()?.to_vec();
+                    Ok((status, content_type, body))
+                })();
+            let _ = sender.send(result);
+        });
+
+        let (status, content_type, body) = loop {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            match receiver.recv_timeout(Duration::from_millis(50)) {
+                Ok(result) => break result?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(TtsError::Provider(
+                        "HTTP TTS worker stopped without a response".into(),
+                    ))
+                }
+            }
+        };
+        cancel.check()?;
         if !status.is_success() {
             let message = String::from_utf8_lossy(&body)
                 .trim()
@@ -977,6 +1167,23 @@ fn credential_from_env(reference: &str) -> Option<String> {
     env::var(variable).ok().filter(|value| !value.is_empty())
 }
 
+fn cleanup_daemon_audio(audio_path: &str) {
+    let path = Path::new(audio_path);
+    let _ = fs::remove_file(path);
+    if let Some(parent) = path.parent() {
+        let is_generation_dir = parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("quoth_tts_"));
+        if is_generation_dir {
+            // The daemon creates one directory per generation. It is empty
+            // after the WAV is removed, so remove_dir is sufficient and does
+            // not recursively delete a caller's files.
+            let _ = fs::remove_dir(parent);
+        }
+    }
+}
+
 fn temporary_audio_path() -> PathBuf {
     static NEXT_PATH: AtomicU64 = AtomicU64::new(0);
     let sequence = NEXT_PATH.fetch_add(1, Ordering::Relaxed);
@@ -1000,6 +1207,7 @@ fn normalize_format(format: &str) -> String {
         "wave" => "wav".into(),
         "mpeg" => "mp3".into(),
         "x-wav" => "wav".into(),
+        "x-pcm" | "raw" | "l16" | "pcm_s16le" => "pcm".into(),
         other => other.into(),
     }
 }
@@ -1016,7 +1224,8 @@ fn audio_format_from_mime(mime: &str) -> Option<String> {
         "audio/mpeg" | "audio/mp3" => Some("mp3".into()),
         "audio/ogg" | "application/ogg" => Some("ogg".into()),
         "audio/flac" | "audio/x-flac" => Some("flac".into()),
-        "audio/pcm" | "application/pcm" => Some("pcm".into()),
+        "audio/pcm" | "application/pcm" | "audio/x-pcm" | "audio/raw" | "audio/x-raw"
+        | "audio/l16" => Some("pcm".into()),
         _ => None,
     }
 }
@@ -1050,15 +1259,23 @@ fn decode_http_response(body: Vec<u8>, content_type: Option<&str>) -> Result<Tts
     if body.is_empty() {
         return Err(TtsError::EmptyAudio);
     }
-    let is_json = content_type
+    let json_content_type = content_type
         .map(|value| value.to_ascii_lowercase().contains("json"))
-        .unwrap_or_else(|| looks_like_json(&body));
+        .unwrap_or(false);
+    let audio_content_type = content_type.and_then(audio_format_from_mime).is_some();
+    // Some HTTP APIs label JSON as text/plain or application/octet-stream.
+    // Sniff the body in that case, but never mistake raw PCM (which can start
+    // with either '{' or '[') for JSON when an audio content type is explicit.
+    let is_json = json_content_type || (looks_like_json(&body) && !audio_content_type);
     if is_json {
         return decode_json_audio(&body);
     }
 
-    let format = detect_audio_format(&body)
-        .or_else(|| content_type.and_then(audio_format_from_mime))
+    // Honor an explicit audio MIME type before magic-byte sniffing. Raw PCM
+    // can begin with 0xff 0xe0 and otherwise be misidentified as MP3.
+    let format = content_type
+        .and_then(audio_format_from_mime)
+        .or_else(|| detect_audio_format(&body))
         .unwrap_or_else(|| "bin".into());
     Ok(TtsAudio::new(body, format))
 }
@@ -1180,6 +1397,26 @@ mod tests {
     }
 
     #[test]
+    fn provider_ids_are_case_insensitive() {
+        let mut registry = ProviderRegistry::empty();
+        registry.register("Mock", MockProvider);
+        registry.set_default("MOCK");
+        assert_eq!(registry.default_provider(), "MOCK");
+        assert!(registry.get("mOcK").is_some());
+        assert_eq!(
+            registry
+                .synthesize(
+                    Some("MoCk"),
+                    &TtsRequest::from_text("hello"),
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+                .audio,
+            b"hello"
+        );
+    }
+
+    #[test]
     fn request_validation_does_not_preprocess_text() {
         let request = TtsRequest::from_text("  **keep me**  ");
         let mut registry = ProviderRegistry::empty();
@@ -1250,6 +1487,35 @@ mod tests {
     }
 
     #[test]
+    fn http_response_decoder_handles_pcm_and_mislabeled_json() {
+        let pcm =
+            decode_http_response(b"\xff\xe0raw-pcm".to_vec(), Some("audio/x-pcm; rate=24000"))
+                .unwrap();
+        assert_eq!(pcm.format, "pcm");
+        assert_eq!(pcm.audio, b"\xff\xe0raw-pcm");
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(b"pcm-audio");
+        let body = serde_json::json!({"audio_base64": encoded, "format": "pcm"}).to_string();
+        for content_type in [Some("text/plain"), Some("application/octet-stream"), None] {
+            let decoded = decode_http_response(body.clone().into_bytes(), content_type).unwrap();
+            assert_eq!(decoded.format, "pcm");
+            assert_eq!(decoded.audio, b"pcm-audio");
+        }
+    }
+
+    #[test]
+    fn daemon_audio_cleanup_removes_the_generation_directory() {
+        let directory = tempfile::Builder::new()
+            .prefix("quoth_tts_")
+            .tempdir()
+            .unwrap();
+        let audio = directory.path().join("quoth.wav");
+        std::fs::write(&audio, b"wav").unwrap();
+        cleanup_daemon_audio(audio.to_str().unwrap());
+        assert!(!directory.path().exists());
+    }
+
+    #[test]
     fn kokoro_language_codes_preserve_the_existing_default() {
         assert_eq!(kokoro_language_code("", "bf_lily"), "b");
         assert_eq!(kokoro_language_code("en-us", "am_adam"), "a");
@@ -1286,6 +1552,81 @@ mod tests {
             .synthesize(Some("mock"), &TtsRequest::from_text("hello"), &cancel)
             .unwrap_err();
         assert!(matches!(error, TtsError::Cancelled));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_socket_is_replaced_when_daemon_starts() {
+        use std::os::unix::net::UnixListener;
+
+        if Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let socket_path = directory.path().join("tts.sock");
+        drop(UnixListener::bind(&socket_path).unwrap());
+        let script = directory.path().join("daemon.py");
+        std::fs::write(
+            &script,
+            format!(
+                "import socket\nserver = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nserver.bind({socket_path:?})\nserver.listen(5)\nwhile True:\n    connection, _ = server.accept()\n    connection.close()\n"
+            ),
+        )
+        .unwrap();
+        let config = KokoroConfig {
+            socket_path: socket_path.clone(),
+            python: PathBuf::from("python3"),
+            script,
+            start_daemon: true,
+            daemon_start_timeout: Duration::from_secs(5),
+            ..KokoroConfig::default()
+        };
+        let provider = KokoroProvider::new(config);
+        let result = provider.ensure_daemon(&CancellationToken::new());
+        let available = provider.daemon_socket_available();
+        if let Ok(mut child_slot) = provider.daemon_child.lock() {
+            if let Some(child) = child_slot.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            *child_slot = None;
+        }
+        result.unwrap();
+        assert!(available);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oneshot_cancellation_interrupts_a_blocking_child() {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("sleep.sh");
+        std::fs::write(&script, "exec sleep 30\n").unwrap();
+        let config = KokoroConfig {
+            python: PathBuf::from("/bin/sh"),
+            script,
+            start_daemon: false,
+            ..KokoroConfig::default()
+        };
+        let provider = KokoroProvider::new(config);
+        let cancel = CancellationToken::new();
+        let canceller = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            canceller.cancel();
+        });
+        let started = Instant::now();
+        let error = provider
+            .oneshot(
+                &TtsRequest::from_text("hello"),
+                "bf_lily",
+                "1.00",
+                "b",
+                &cancel,
+            )
+            .unwrap_err();
+        assert!(matches!(error, TtsError::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        handle.join().unwrap();
     }
 
     #[test]

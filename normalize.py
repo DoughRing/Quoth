@@ -8,11 +8,11 @@ The back-end never knows the source.
 Usage:
   python3 normalize.py [--frontend-only]
 
---frontend-only runs source detection and the selected PDF, LaTeX, or
-Markdown front end, then skips the shared generic back-end phases.  The
-downstream zyphra-textnorm Rust pipeline performs spoken-form normalization
-afterward, avoiding double normalization.  Without the flag, the full
-pipeline is unchanged.
+--frontend-only runs source detection, the selected PDF, LaTeX, or Markdown
+front end, and the domain/scientific compatibility phases.  It skips the
+generic spoken-form phase owned by the downstream zyphra-textnorm Rust
+pipeline, avoiding double normalization.  Without the flag, the full pipeline
+is unchanged.
 """
 import re, sys, unicodedata as _ud, ftfy
 
@@ -1285,12 +1285,16 @@ elif frontend == 'pdf':
     t = _frontend_pdf(t)
 
 # Shared back-end: source-agnostic normalization.  The Rust pipeline runs
-# zyphra-textnorm afterward when --frontend-only is requested.
+# zyphra-textnorm afterward when --frontend-only is requested.  Keep the
+# domain/scientific phases in both modes: zyphra does not know chemicals,
+# citations, or the scientific symbols handled here.  Phase B contains the
+# generic spoken forms and is deliberately left to zyphra in frontend-only
+# mode, so those forms are not normalized twice.
+t = _phase0(t)
+t = _phaseA(t)
 if not FRONTEND_ONLY:
-    t = _phase0(t)
-    t = _phaseA(t)
     t = _phaseB(t)
-    t = _phaseC(t)
-    t = _phaseD(t)
+t = _phaseC(t)
+t = _phaseD(t)
 
 sys.stdout.write(t)

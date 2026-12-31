@@ -80,18 +80,82 @@ impl Hotkey {
         self.key_code == key_code && self.modifiers == modifiers
     }
 
-    /// Parse forms such as `option+shift+/`, `ctrl+alt+k`, and `⌥⇧'`.
+    /// Parse forms such as `option+shift+/`, `ctrl+alt+k`, `ctrl+:`,
+    /// `ctrl++`, and `⌥⇧'`.
     /// A modifier is required so a plain letter is never stolen globally.
     pub fn parse(input: &str) -> Result<Self, String> {
         let input = input.trim();
         if input.is_empty() {
             return Err("hotkey is empty".into());
         }
+        // A colon is also a printable key. Only accept the raw representation
+        // when it actually parses; otherwise continue with readable parsing.
         if input.contains(':') {
-            return Self::parse_raw(input);
+            if let Ok(hotkey) = Self::parse_raw(input) {
+                return Ok(hotkey);
+            }
         }
 
-        let (mut modifiers, key_token) = if input.contains('+') {
+        let (mut modifiers, key_token) = Self::parse_readable_tokens(input)?;
+        if key_token.is_empty() {
+            return Err("hotkey has no key".into());
+        }
+        if modifiers.is_empty() {
+            return Err("global hotkeys need at least one modifier".into());
+        }
+
+        let (key_code, key_name, implicit_shift) = parse_key(&key_token)?;
+        if implicit_shift {
+            modifiers.insert(Modifiers::SHIFT);
+        }
+        Ok(Self::new(key_code, modifiers, key_name))
+    }
+
+    fn parse_readable_tokens(input: &str) -> Result<(Modifiers, String), String> {
+        // In `ctrl++`, the final plus is the key rather than an empty token.
+        // The prefix must contain modifiers only, so `ctrl+` remains an
+        // incomplete shortcut and is rejected below.
+        if let Some(modifier_input) = input.strip_suffix("++") {
+            let mut modifiers = Modifiers::default();
+            for part in modifier_input.split('+') {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                let modifier = parse_modifier(part)
+                    .ok_or_else(|| format!("multiple keys in hotkey: {input}"))?;
+                modifiers.insert(modifier);
+            }
+            if !modifiers.is_empty() {
+                return Ok((modifiers, "+".into()));
+            }
+        }
+
+        // Also accept the native modifier-symbol spelling `⌥+` for Option+Plus.
+        if let Some(modifier_input) = input.strip_suffix('+') {
+            if !modifier_input.contains('+')
+                && modifier_input
+                    .chars()
+                    .all(|character| matches!(character, '⌃' | '⌥' | '⇧' | '⌘' | ' ' | '\t'))
+            {
+                let mut modifiers = Modifiers::default();
+                for character in modifier_input.chars() {
+                    let modifier = match character {
+                        '⌃' => Modifiers::CONTROL,
+                        '⌥' => Modifiers::OPTION,
+                        '⇧' => Modifiers::SHIFT,
+                        '⌘' => Modifiers::COMMAND,
+                        _ => continue,
+                    };
+                    modifiers.insert(modifier);
+                }
+                if !modifiers.is_empty() {
+                    return Ok((modifiers, "+".into()));
+                }
+            }
+        }
+
+        if input.contains('+') {
             let mut modifiers = Modifiers::default();
             let mut key = None;
             for part in input.split('+') {
@@ -101,14 +165,14 @@ impl Hotkey {
                 }
                 if let Some(modifier) = parse_modifier(part) {
                     modifiers.insert(modifier);
-                } else if key.replace(part).is_some() {
+                } else if key.replace(part.to_string()).is_some() {
                     return Err(format!("multiple keys in hotkey: {input}"));
                 }
             }
-            (
+            Ok((
                 modifiers,
                 key.ok_or_else(|| "hotkey has no key".to_string())?,
-            )
+            ))
         } else {
             let mut modifiers = Modifiers::default();
             let mut rest = input;
@@ -123,23 +187,8 @@ impl Hotkey {
                 modifiers.insert(modifier);
                 rest = &rest[first.len_utf8()..];
             }
-            (modifiers, rest)
-        };
-
-        if key_token.is_empty() {
-            return Err("hotkey has no key".into());
+            Ok((modifiers, rest.to_string()))
         }
-        if modifiers.is_empty() {
-            return Err("global hotkeys need at least one modifier".into());
-        }
-
-        let (key_code, mut key_name, implicit_shift) = parse_key(key_token)?;
-        if implicit_shift {
-            modifiers.insert(Modifiers::SHIFT);
-        }
-        // Keep the canonical spelling independent of the input's capitalization.
-        key_name = key_name.to_string();
-        Ok(Self::new(key_code, modifiers, key_name))
     }
 
     /// Parse the encoding used by the existing Swift app: `keyCode:rawModifiers`.
@@ -157,37 +206,8 @@ impl Hotkey {
         if parts.next().is_some() {
             return Err(format!("invalid raw hotkey: {input}"));
         }
-        const CONTROL: u32 = 1 << 18;
-        const OPTION: u32 = 1 << 19;
-        const SHIFT: u32 = 1 << 17;
-        const COMMAND: u32 = 1 << 20;
-        let mut modifiers = Modifiers::default();
-        if raw & CONTROL != 0 {
-            modifiers.insert(Modifiers::CONTROL);
-        }
-        if raw & OPTION != 0 {
-            modifiers.insert(Modifiers::OPTION);
-        }
-        if raw & SHIFT != 0 {
-            modifiers.insert(Modifiers::SHIFT);
-        }
-        if raw & COMMAND != 0 {
-            modifiers.insert(Modifiers::COMMAND);
-        }
-        // Some early Rust configs used the compact low bits for control and
-        // option. Accept those without confusing unrelated AppKit flags.
-        let supported_mask = CONTROL | OPTION | SHIFT | COMMAND | 0x3;
-        if raw & !supported_mask == 0 {
-            if raw & 0x1 != 0 {
-                modifiers.insert(Modifiers::CONTROL);
-            }
-            if raw & 0x2 != 0 {
-                modifiers.insert(Modifiers::OPTION);
-            }
-        }
-        if modifiers.is_empty() {
-            return Err("global hotkeys need at least one modifier".into());
-        }
+        let modifiers = decode_raw_modifiers(raw)
+            .ok_or_else(|| "global hotkeys need at least one modifier".to_string())?;
         Ok(Self::new(code, modifiers, key_name_for_code(code)))
     }
 
@@ -291,7 +311,45 @@ impl HotkeyConfig {
     }
 }
 
-fn key_name_for_code(code: u16) -> String {
+fn decode_raw_modifiers(raw: u32) -> Option<Modifiers> {
+    const NS_CONTROL: u32 = 1;
+    const NS_OPTION: u32 = 1 << 1;
+    const NS_SHIFT: u32 = 1 << 17;
+    const NS_COMMAND: u32 = 1 << 20;
+    // CGEventFlags and the compact representation used by early Rust configs.
+    const CG_CONTROL: u32 = 1 << 18;
+    const CG_OPTION: u32 = 1 << 19;
+
+    let high_bits = NS_SHIFT | NS_COMMAND | CG_CONTROL | CG_OPTION;
+    let mut modifiers = Modifiers::default();
+    if raw & high_bits != 0 {
+        if raw & (NS_CONTROL | CG_CONTROL) != 0 {
+            modifiers.insert(Modifiers::CONTROL);
+        }
+        if raw & (NS_OPTION | CG_OPTION) != 0 {
+            modifiers.insert(Modifiers::OPTION);
+        }
+        if raw & NS_SHIFT != 0 {
+            modifiers.insert(Modifiers::SHIFT);
+        }
+        if raw & NS_COMMAND != 0 {
+            modifiers.insert(Modifiers::COMMAND);
+        }
+    } else if raw <= u32::from(u8::MAX) {
+        // The low nibble is the compact Modifiers representation. Other low
+        // bits are masked off by `from_bits`, just as they are for callers.
+        modifiers = Modifiers::from_bits(raw as u8);
+    } else {
+        return None;
+    }
+    (!modifiers.is_empty()).then_some(modifiers)
+}
+
+/// Return the canonical readable name for an ANSI virtual key code.
+///
+/// Keep this mapping in one place: raw config values and readable values must
+/// agree on names, including function and keypad keys.
+pub(crate) fn key_name_for_code(code: u16) -> String {
     let name = match code {
         0 => "a",
         1 => "s",
@@ -341,10 +399,11 @@ fn key_name_for_code(code: u16) -> String {
         47 => ".",
         48 => "tab",
         49 => "space",
+        50 => "`",
         51 => "delete",
         53 => "escape",
         36 => "return",
-        76 => "return",
+        76 => "keypad_return",
         117 => "forwarddelete",
         123 => "left",
         124 => "right",
@@ -354,7 +413,44 @@ fn key_name_for_code(code: u16) -> String {
         119 => "end",
         116 => "pageup",
         121 => "pagedown",
-        _ => return format!("key{code}"),
+        105 => "f13",
+        107 => "f14",
+        113 => "f15",
+        106 => "f16",
+        64 => "f17",
+        79 => "f18",
+        80 => "f19",
+        90 => "f20",
+        122 => "f1",
+        120 => "f2",
+        99 => "f3",
+        118 => "f4",
+        96 => "f5",
+        97 => "f6",
+        98 => "f7",
+        100 => "f8",
+        101 => "f9",
+        109 => "f10",
+        103 => "f11",
+        111 => "f12",
+        82 => "keypad_0",
+        83 => "keypad_1",
+        84 => "keypad_2",
+        85 => "keypad_3",
+        86 => "keypad_4",
+        87 => "keypad_5",
+        88 => "keypad_6",
+        89 => "keypad_7",
+        91 => "keypad_8",
+        92 => "keypad_9",
+        65 => "keypad_decimal",
+        67 => "keypad_multiply",
+        69 => "keypad_plus",
+        71 => "keypad_clear",
+        75 => "keypad_divide",
+        78 => "keypad_minus",
+        81 => "keypad_equals",
+        _ => return format!("key_{code}"),
     };
     name.into()
 }
@@ -371,25 +467,32 @@ fn parse_modifier(token: &str) -> Option<Modifiers> {
 
 fn parse_key(token: &str) -> Result<(u16, String, bool), String> {
     let lower = token.to_ascii_lowercase();
+    // Named aliases include the shifted spelling where that is useful in a
+    // readable shortcut. Canonical raw names are handled by the table below.
     let named = match lower.as_str() {
-        "space" | "spacebar" => Some((49, "space")),
-        "return" | "enter" => Some((36, "return")),
-        "escape" | "esc" => Some((53, "escape")),
-        "tab" => Some((48, "tab")),
-        "delete" | "backspace" => Some((51, "delete")),
-        "forwarddelete" | "forward-delete" => Some((117, "forwarddelete")),
-        "up" | "arrowup" => Some((126, "up")),
-        "down" | "arrowdown" => Some((125, "down")),
-        "left" | "arrowleft" => Some((123, "left")),
-        "right" | "arrowright" => Some((124, "right")),
-        "home" => Some((115, "home")),
-        "end" => Some((119, "end")),
-        "pageup" => Some((116, "pageup")),
-        "pagedown" => Some((121, "pagedown")),
+        "space" | "spacebar" => Some((49, "space", false)),
+        "return" | "enter" => Some((36, "return", false)),
+        "escape" | "esc" => Some((53, "escape", false)),
+        "tab" => Some((48, "tab", false)),
+        "delete" | "backspace" => Some((51, "delete", false)),
+        "forwarddelete" | "forward-delete" => Some((117, "forwarddelete", false)),
+        "up" | "arrowup" => Some((126, "up", false)),
+        "down" | "arrowdown" => Some((125, "down", false)),
+        "left" | "arrowleft" => Some((123, "left", false)),
+        "right" | "arrowright" => Some((124, "right", false)),
+        "home" => Some((115, "home", false)),
+        "end" => Some((119, "end", false)),
+        "pageup" => Some((116, "pageup", false)),
+        "pagedown" => Some((121, "pagedown", false)),
+        "plus" => Some((24, "=", true)),
+        "colon" => Some((41, ";", true)),
+        "questionmark" => Some((44, "/", true)),
+        "underscore" => Some((27, "-", true)),
+        "doublequote" => Some((39, "'", true)),
         _ => None,
     };
-    if let Some((code, name)) = named {
-        return Ok((code, name.into(), false));
+    if let Some((code, name, shift)) = named {
+        return Ok((code, name.into(), shift));
     }
 
     let mut chars = token.chars();
@@ -434,9 +537,9 @@ fn parse_key(token: &str) -> Result<(u16, String, bool), String> {
                 10 => 109,
                 11 => 103,
                 12 => 111,
-                13 => 107,
-                14 => 113,
-                15 => 105,
+                13 => 105,
+                14 => 107,
+                15 => 113,
                 16 => 106,
                 17 => 64,
                 18 => 79,
@@ -445,6 +548,26 @@ fn parse_key(token: &str) -> Result<(u16, String, bool), String> {
                 _ => return Err(format!("unsupported function key: {token}")),
             };
             return Ok((code, lower, false));
+        }
+    }
+
+    // Every name emitted by `key_name_for_code` must be accepted again by the
+    // readable parser. This covers keypad keys and keeps raw/readable round
+    // trips lossless without maintaining a second, drifting name table.
+    for code in 0..=127 {
+        let name = key_name_for_code(code);
+        if name == lower {
+            return Ok((code, name, false));
+        }
+    }
+
+    // Accept the old `key123` spelling as well as the canonical `key_123`.
+    if let Some(number) = lower
+        .strip_prefix("key_")
+        .or_else(|| lower.strip_prefix("key"))
+    {
+        if let Ok(code) = number.parse::<u16>() {
+            return Ok((code, format!("key_{code}"), false));
         }
     }
     Err(format!("unsupported key: {token}"))

@@ -11,7 +11,9 @@
 
 set -eo pipefail
 
-VENV_DIR="${VENV_DIR:-$HOME/.local/share/quoth/venv}"
+QUOTH_DATA_DIR="${QUOTH_DATA_DIR:-$HOME/.local/share/quoth}"
+export QUOTH_DATA_DIR
+VENV_DIR="${VENV_DIR:-$QUOTH_DATA_DIR/venv}"
 
 # ── Pinned mlx-audio version ─────────────────────────────────────
 # tts_server.py monkeypatches mlx-audio INTERNALS: the iSTFTNet SineGen
@@ -62,7 +64,7 @@ find_python() {
 # ── Download standalone Python ────────────────────────────────────
 # If no system Python 3.10+ exists, fetch a standalone build from
 # python-build-standalone (Astral).  ~17 MB download, ~80 MB extracted.
-STANDALONE_DIR="$HOME/.local/share/quoth/python"
+STANDALONE_DIR="$QUOTH_DATA_DIR/python"
 STANDALONE_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20260211/cpython-3.12.12+20260211-aarch64-apple-darwin-install_only.tar.gz"
 STANDALONE_SHA256="20d98bd10cf59e3c16dc4e44b57be351b250fc1089e95b2839f440f79413ed47"
 
@@ -149,6 +151,9 @@ if [ -d "$VENV_DIR" ] && "$VENV_DIR/bin/python3" -c "import mlx_audio" 2>/dev/nu
         echo "Repinning mlx-audio $_have_mlx → $MLX_AUDIO_VERSION…"
         if ! "$VENV_DIR/bin/pip" install "mlx-audio==$MLX_AUDIO_VERSION" 2>&1; then
             echo "ERROR: failed to install mlx-audio==$MLX_AUDIO_VERSION (have $_have_mlx). Local TTS may refuse to start." >&2
+            # The pin is required by tts_server.py's monkeypatches.  Do not let
+            # a failed repin fall through and report a successful installation.
+            exit 1
         fi
     fi
 else
@@ -203,7 +208,7 @@ fi
 # is enabled (the stt_server daemon fetches it).  Set
 # QUOTH_PREFETCH_STT_CLEANUP=1 to pre-fetch it here instead.  Gated to the real
 # install dir so the test dev venv never pulls it.
-if [ "${QUOTH_PREFETCH_STT_CLEANUP:-0}" = "1" ] && [ "$VENV_DIR" = "$HOME/.local/share/quoth/venv" ]; then
+if [ "${QUOTH_PREFETCH_STT_CLEANUP:-0}" = "1" ] && [ "$VENV_DIR" = "$QUOTH_DATA_DIR/venv" ]; then
     STT_CLEANUP_MODEL_ID="${STT_CLEANUP_MODEL:-mlx-community/gemma-3-12b-it-qat-4bit}"
     if ! "$VENV_DIR/bin/python3" -c "from huggingface_hub import try_to_load_from_cache; assert try_to_load_from_cache('$STT_CLEANUP_MODEL_ID', 'config.json') is not None" 2>/dev/null; then
         echo "Downloading dictation cleanup model ($STT_CLEANUP_MODEL_ID, ~7.5 GB)…"
@@ -222,17 +227,48 @@ if [ "${QUOTH_PREFETCH_STT_CLEANUP:-0}" = "1" ] && [ "$VENV_DIR" = "$HOME/.local
 fi
 
 # ── Update config (skip for dev/test venvs) ──────────────────────
-if [ "$VENV_DIR" = "$HOME/.local/share/quoth/venv" ]; then
+# Rust accepts several spellings for the same setting.  Check the whole alias
+# group before adding a default, otherwise an appended canonical key can override
+# a value the user customized through an alias.  Keep these groups in sync with
+# canonical_key in src-tauri/src/config.rs.
+_config_has_any() {
+    local config_file="$1"
+    shift
+    local key
+    for key in "$@"; do
+        if grep -q -E "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=" "$config_file"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+if [ "$VENV_DIR" = "$QUOTH_DATA_DIR/venv" ]; then
     _CONFIG="$HOME/.config/quoth/config"
+    # The config can contain provider credential references.  Create both new
+    # files and directories with owner-only permissions, and tighten an existing
+    # config when it is rewritten below.
+    umask 077
     mkdir -p "$(dirname "$_CONFIG")"
+    chmod 700 "$(dirname "$_CONFIG")"
 
     if [ -f "$_CONFIG" ]; then
         # Existing config: leave user settings intact, stripping only the
         # legacy cloud-backend and unused TTS cleanup-model keys (no longer read by speak.sh).
         _TMPCONF=$(mktemp)
         while IFS= read -r line; do
-            case "$line" in
-                TTS_BACKEND=*|TTS_BACKENDS_INSTALLED=*|VOICE_ID=*|MODEL_ID=*|STABILITY=*|SIMILARITY_BOOST=*|STYLE=*|USE_SPEAKER_BOOST=*|SPEED=*|LLM_*=*|OLLAMA_*=*)
+            # Plaintext credentials are not configuration values.  Remove both
+            # legacy spellings, including hand-edited export/whitespace forms;
+            # the credential reference backfill below supplies the new setting.
+            if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?(TTS_API_KEY|LEGACY_CLOUD_API_KEY)[[:space:]]*= ]]; then
+                continue
+            fi
+            _config_key=""
+            if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*= ]]; then
+                _config_key="${BASH_REMATCH[2]}"
+            fi
+            case "$_config_key" in
+                TTS_BACKEND|TTS_BACKENDS_INSTALLED|VOICE_ID|MODEL_ID|STABILITY|SIMILARITY_BOOST|STYLE|USE_SPEAKER_BOOST|SPEED|LLM_*|OLLAMA_*)
                     ;;
                 *)
                     printf '%s\n' "$line"
@@ -240,15 +276,25 @@ if [ "$VENV_DIR" = "$HOME/.local/share/quoth/venv" ]; then
             esac
         done < "$_CONFIG" > "$_TMPCONF"
         # Backfill settings introduced by the Rust app without overwriting
-        # values the user has already customized.
-        grep -q '^READ_HOTKEY=' "$_TMPCONF" || printf 'READ_HOTKEY="44:655360"\n' >> "$_TMPCONF"
-        grep -q '^PAUSE_HOTKEY=' "$_TMPCONF" || printf 'PAUSE_HOTKEY="49:524288"\n' >> "$_TMPCONF"
-        grep -q '^DICTATE_HOTKEY=' "$_TMPCONF" || printf 'DICTATE_HOTKEY="39:655360"\n' >> "$_TMPCONF"
-        grep -q '^TTS_PROVIDER=' "$_TMPCONF" || printf 'TTS_PROVIDER="kokoro"\n' >> "$_TMPCONF"
-        grep -q '^TTS_LANGUAGE=' "$_TMPCONF" || printf 'TTS_LANGUAGE="en"\n' >> "$_TMPCONF"
-        grep -q '^TTS_API_ENDPOINT=' "$_TMPCONF" || printf 'TTS_API_ENDPOINT="http://127.0.0.1:8080/v1/audio/speech"\n' >> "$_TMPCONF"
-        grep -q '^TTS_API_MODEL=' "$_TMPCONF" || printf 'TTS_API_MODEL="default"\n' >> "$_TMPCONF"
-        grep -q '^TTS_API_KEY_ENV=' "$_TMPCONF" || printf 'TTS_API_KEY_ENV="QUOTH_TTS_API_KEY"\n' >> "$_TMPCONF"
+        # values the user has already customized.  The alias groups mirror
+        # canonical_key in src-tauri/src/config.rs.
+        _config_has_any "$_TMPCONF" READ_HOTKEY SPEAK_HOTKEY SPEECH_HOTKEY || \
+            printf 'READ_HOTKEY="44:655360"\n' >> "$_TMPCONF"
+        _config_has_any "$_TMPCONF" PAUSE_HOTKEY || \
+            printf 'PAUSE_HOTKEY="49:524288"\n' >> "$_TMPCONF"
+        _config_has_any "$_TMPCONF" DICTATE_HOTKEY || \
+            printf 'DICTATE_HOTKEY="39:655360"\n' >> "$_TMPCONF"
+        _config_has_any "$_TMPCONF" TTS_PROVIDER TTS_PROVIDER_ID || \
+            printf 'TTS_PROVIDER="kokoro"\n' >> "$_TMPCONF"
+        _config_has_any "$_TMPCONF" TTS_LANGUAGE || \
+            printf 'TTS_LANGUAGE="en"\n' >> "$_TMPCONF"
+        _config_has_any "$_TMPCONF" TTS_ENDPOINT TTS_API_ENDPOINT || \
+            printf 'TTS_API_ENDPOINT="http://127.0.0.1:8080/v1/audio/speech"\n' >> "$_TMPCONF"
+        _config_has_any "$_TMPCONF" TTS_MODEL TTS_API_MODEL || \
+            printf 'TTS_API_MODEL="default"\n' >> "$_TMPCONF"
+        _config_has_any "$_TMPCONF" TTS_CREDENTIAL_REF TTS_API_KEY_REF \
+            TTS_SECURE_CREDENTIAL_REF TTS_API_KEY_ENV || \
+            printf 'TTS_API_KEY_ENV="QUOTH_TTS_API_KEY"\n' >> "$_TMPCONF"
         mv "$_TMPCONF" "$_CONFIG"
     else
         # Create local-only config
@@ -271,6 +317,7 @@ TTS_API_MODEL="default"
 TTS_API_KEY_ENV="QUOTH_TTS_API_KEY"
 EOF
     fi
+    chmod 600 "$_CONFIG"
 
     echo "Config updated: local TTS available."
 fi

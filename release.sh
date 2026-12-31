@@ -27,6 +27,28 @@ REPO="DoughRing/Quoth"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHANGELOG="$SCRIPT_DIR/CHANGELOG.md"
 
+# A release must be reproducible from a clean, tagged commit.  Source archives
+# do not contain Git metadata, and QUOTH_RELEASE_SKIP_GIT_CHECK=1 is available
+# for intentional local packaging tests; normal Git checkouts are gated.
+if [ "${QUOTH_RELEASE_SKIP_GIT_CHECK:-0}" = "1" ]; then
+    echo "Warning: skipping the clean tagged commit check (QUOTH_RELEASE_SKIP_GIT_CHECK=1)." >&2
+elif git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if ! _RELEASE_STATUS=$(git -C "$SCRIPT_DIR" status --porcelain); then
+        echo "Error: could not inspect the Git worktree; refusing to release." >&2
+        exit 1
+    fi
+    if [ -n "$_RELEASE_STATUS" ]; then
+        echo "Error: release requires a clean Git worktree; commit or stash changes first." >&2
+        exit 1
+    fi
+    if ! git -C "$SCRIPT_DIR" tag --points-at HEAD | grep -Fx "$TAG" >/dev/null; then
+        echo "Error: $TAG must tag HEAD before running release.sh." >&2
+        exit 1
+    fi
+else
+    echo "Warning: not a Git checkout; skipping the clean tagged commit check." >&2
+fi
+
 if [ ! -f "$CHANGELOG" ]; then
     echo "Error: CHANGELOG.md not found at $CHANGELOG" >&2
     exit 1
@@ -62,7 +84,7 @@ See the [README](https://github.com/DoughRing/Quoth#readme) for full documentati
 # and packages a DMG. Two assets: the versioned name (quoth-v1.2.0.dmg) for the
 # release page, plus a stable "quoth.dmg" so
 # releases/latest/download/quoth.dmg keeps working.
-bash "$SCRIPT_DIR/build-dmg.sh" "$VERSION"
+QUOTH_REQUIRE_STABLE_SIGNING=1 bash "$SCRIPT_DIR/build-dmg.sh" "$VERSION"
 ASSET_NAME="quoth-${TAG}.dmg"
 DMG="$SCRIPT_DIR/$ASSET_NAME"
 [ -f "$DMG" ] || { echo "Error: build-dmg.sh did not produce $DMG" >&2; exit 1; }

@@ -121,11 +121,18 @@ done
 chmod +x "$APP/Contents/Resources/speak.sh" \
          "$APP/Contents/Resources/install-local.sh"
 
+# Keep the required upstream notices with the app as well as in the DMG root.
+# The zyphra-textnorm notice set includes the NeMo, sacremoses, and Unicode CLDR
+# licenses; do not replace it with Quoth's own Unlicense.
+cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
+mkdir -p "$APP/Contents/Resources/third_party"
+cp -R third_party/. "$APP/Contents/Resources/third_party/"
+
 # Keep the existing CoreAudio helper when its source is present. A prebuilt
 # helper is also accepted; without either, speak.sh retains its afplay fallback.
 if [ -f quoth-audio.swift ]; then
     echo "  Compiling the CoreAudio helper…"
-    xcrun swiftc quoth-audio.swift -o "$APP/Contents/Resources/quoth-audio" -O
+    xcrun swiftc quoth-audio.swift -o "$APP/Contents/Resources/quoth-audio" -O -target arm64-apple-macosx13.0
 elif [ -f quoth-audio ]; then
     cp quoth-audio "$APP/Contents/Resources/quoth-audio"
 elif [ -f src-tauri/target/release/quoth-audio ]; then
@@ -135,6 +142,22 @@ else
 fi
 if [ -f "$APP/Contents/Resources/quoth-audio" ]; then
     chmod +x "$APP/Contents/Resources/quoth-audio"
+fi
+
+# AppKit pasteboard promise helper.  It snapshots and restores the clipboard
+# around the synthesized paste command; the Rust app has a plain pbcopy fallback.
+if [ -f quoth-pasteboard.swift ]; then
+    echo "  Compiling the pasteboard helper…"
+    xcrun swiftc quoth-pasteboard.swift -o "$APP/Contents/Resources/quoth-pasteboard" -O -target arm64-apple-macosx13.0
+elif [ -f quoth-pasteboard ]; then
+    cp quoth-pasteboard "$APP/Contents/Resources/quoth-pasteboard"
+elif [ -f src-tauri/target/release/quoth-pasteboard ]; then
+    cp src-tauri/target/release/quoth-pasteboard "$APP/Contents/Resources/quoth-pasteboard"
+else
+    echo "  Warning: quoth-pasteboard not found; using the clipboard fallback."
+fi
+if [ -f "$APP/Contents/Resources/quoth-pasteboard" ]; then
+    chmod +x "$APP/Contents/Resources/quoth-pasteboard"
 fi
 
 # 2. Icon and required app metadata. Patch the Tauri-generated plist rather than
@@ -162,24 +185,63 @@ set_plist NSMicrophoneUsageDescription string "Quoth records your voice to trans
 set_plist CFBundleIconFile string AppIcon
 
 # 3. Sign with the reusable self-signed identity so the Accessibility grant
-#    persists across updates (falls back to ad-hoc if the cert isn't present).
+#    persists across updates. Direct local builds may use ad-hoc signing, but
+#    release.sh sets QUOTH_REQUIRE_STABLE_SIGNING=1 to make a missing identity
+#    a hard error rather than silently publishing an ad-hoc build.
 SIGN_KC="$HOME/Library/Keychains/quoth-signing.keychain-db"
 SIGN_CN="Quoth Code Signing"
 SIGN_ID="-"
+REQUIRE_STABLE_SIGNING="${QUOTH_REQUIRE_STABLE_SIGNING:-0}"
 SIGN_KC_PW="${QUOTH_SIGNING_KEYCHAIN_PASSWORD:-}"
 _SIGN_PW_FILE="$HOME/.config/quoth/signing-keychain-password"
+# Repair permissions on password files left by older installers before reading
+# them, as well as protecting files created by install.command.
+if [ -f "$_SIGN_PW_FILE" ]; then
+    chmod 600 "$_SIGN_PW_FILE"
+fi
 if [ -z "$SIGN_KC_PW" ] && [ -f "$_SIGN_PW_FILE" ]; then
     SIGN_KC_PW=$(cat "$_SIGN_PW_FILE")
 fi
-if [ -f "$SIGN_KC" ] && [ -n "$SIGN_KC_PW" ] && security unlock-keychain -p "$SIGN_KC_PW" "$SIGN_KC" 2>/dev/null \
-   && security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIGN_CN"; then
-    SIGN_ID="$SIGN_CN"
+if [ -f "$SIGN_KC" ]; then
+    # An already-unlocked keychain does not need its password supplied again.
+    # codesign can use the cached identity; when a password is available,
+    # unlock it explicitly before looking for the reusable identity.
+    if [ -n "$SIGN_KC_PW" ]; then
+        security unlock-keychain -p "$SIGN_KC_PW" "$SIGN_KC" 2>/dev/null || true
+    fi
+    if security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIGN_CN"; then
+        SIGN_ID="$SIGN_CN"
+    fi
 fi
-if [ -f "$APP/Contents/Resources/quoth-audio" ]; then
-    codesign --force --sign "$SIGN_ID" "$APP/Contents/Resources/quoth-audio" 2>/dev/null || true
+if [ "$SIGN_ID" = "-" ] && [ "$REQUIRE_STABLE_SIGNING" = "1" ]; then
+    echo "Error: Quoth Code Signing identity not found; refusing an ad-hoc release build." >&2
+    exit 1
 fi
-codesign --force --sign "$SIGN_ID" --identifier com.quoth.app "$APP" 2>/dev/null || true
+
+if [ "$REQUIRE_STABLE_SIGNING" = "1" ]; then
+    if [ -f "$APP/Contents/Resources/quoth-audio" ]; then
+        codesign --force --sign "$SIGN_ID" "$APP/Contents/Resources/quoth-audio" 2>/dev/null
+    fi
+    if [ -f "$APP/Contents/Resources/quoth-pasteboard" ]; then
+        codesign --force --sign "$SIGN_ID" "$APP/Contents/Resources/quoth-pasteboard" 2>/dev/null
+    fi
+    codesign --force --sign "$SIGN_ID" --identifier com.quoth.app "$APP" 2>/dev/null
+else
+    if [ -f "$APP/Contents/Resources/quoth-audio" ]; then
+        codesign --force --sign "$SIGN_ID" "$APP/Contents/Resources/quoth-audio" 2>/dev/null || true
+    fi
+    if [ -f "$APP/Contents/Resources/quoth-pasteboard" ]; then
+        codesign --force --sign "$SIGN_ID" "$APP/Contents/Resources/quoth-pasteboard" 2>/dev/null || true
+    fi
+    codesign --force --sign "$SIGN_ID" --identifier com.quoth.app "$APP" 2>/dev/null || true
+fi
 codesign --verify --deep --strict "$APP"
+if [ "$REQUIRE_STABLE_SIGNING" = "1" ]; then
+    if codesign -dvvv "$APP" 2>&1 | grep 'Signature=adhoc' >/dev/null; then
+        echo "Error: release app is ad-hoc signed; a reusable identity is required." >&2
+        exit 1
+    fi
+fi
 echo "  Signed with: $SIGN_ID"
 
 # 4. Package the DMG: the app + an /Applications symlink for drag-to-install.
@@ -187,6 +249,9 @@ echo "  Signed with: $SIGN_ID"
 DMG="quoth-v$VERSION.dmg"
 STAGE=$(mktemp -d)
 cp -R "$APP" "$STAGE/Quoth.app"
+cp THIRD_PARTY_NOTICES.md "$STAGE/THIRD_PARTY_NOTICES.md"
+mkdir -p "$STAGE/third_party"
+cp -R third_party/. "$STAGE/third_party/"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
 hdiutil create -volname "Quoth" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG" >/dev/null

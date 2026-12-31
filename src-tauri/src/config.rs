@@ -28,6 +28,8 @@ pub const DEFAULT_STT_CLEANUP_MODEL: &str = "mlx-community/gemma-3-12b-it-qat-4b
 pub const DEFAULT_TTS_PROVIDER_ID: &str = "kokoro";
 pub const DEFAULT_TTS_API_KEY_ENV: &str = "QUOTH_TTS_API_KEY";
 pub const DEFAULT_TTS_API_ENDPOINT: &str = "http://127.0.0.1:8080/v1/audio/speech";
+/// Default model identifier sent to generic HTTP speech providers.
+pub const DEFAULT_TTS_API_MODEL: &str = "default";
 /// The model identifier used by the bundled Kokoro runtime.
 pub const DEFAULT_TTS_MODEL: &str = "mlx-community/Kokoro-82M-bf16";
 
@@ -50,7 +52,7 @@ impl Default for TtsSettings {
     fn default() -> Self {
         Self {
             provider_id: DEFAULT_TTS_PROVIDER_ID.into(),
-            model: DEFAULT_TTS_MODEL.into(),
+            model: DEFAULT_TTS_API_MODEL.into(),
             endpoint: String::new(),
             language: "en".into(),
             credential_ref: None,
@@ -59,7 +61,7 @@ impl Default for TtsSettings {
 }
 
 impl TtsSettings {
-    /// Construct the default local Kokoro configuration.
+    /// Construct default settings for the local Kokoro provider.
     pub fn kokoro() -> Self {
         Self::default()
     }
@@ -96,6 +98,86 @@ pub type TtsConfig = TtsSettings;
 pub enum ConfigError {
     #[error("could not access Quoth configuration: {0}")]
     Io(#[from] io::Error),
+    #[error("invalid Quoth configuration: {0}")]
+    Validation(String),
+}
+
+/// Return the canonical key for a recognized setting. Legacy aliases share a
+/// group so an installer can backfill a default without replacing an earlier
+/// custom value during file parsing.
+fn canonical_key(key: &str) -> Option<&'static str> {
+    match key.trim() {
+        "LOCAL_VOICE" => Some("LOCAL_VOICE"),
+        "LOCAL_SPEED" => Some("LOCAL_SPEED"),
+        "SENTENCE_PAUSE" => Some("SENTENCE_PAUSE"),
+        "STT_MODEL" => Some("STT_MODEL"),
+        "STT_LANGUAGE" => Some("STT_LANGUAGE"),
+        "STT_CLEANUP" => Some("STT_CLEANUP"),
+        "STT_AI_CLEANUP" => Some("STT_AI_CLEANUP"),
+        "STT_CLEANUP_MODEL" => Some("STT_CLEANUP_MODEL"),
+        "SPEAK_HOTKEY" | "READ_HOTKEY" | "SPEECH_HOTKEY" => Some("SPEAK_HOTKEY"),
+        "PAUSE_HOTKEY" => Some("PAUSE_HOTKEY"),
+        "DICTATE_HOTKEY" => Some("DICTATE_HOTKEY"),
+        "TTS_PROVIDER" | "TTS_PROVIDER_ID" => Some("TTS_PROVIDER"),
+        "TTS_API_MODEL" | "TTS_MODEL" => Some("TTS_API_MODEL"),
+        "TTS_API_ENDPOINT" | "TTS_ENDPOINT" => Some("TTS_API_ENDPOINT"),
+        "TTS_LANGUAGE" => Some("TTS_LANGUAGE"),
+        "TTS_API_KEY_ENV"
+        | "TTS_CREDENTIAL_REF"
+        | "TTS_API_KEY_REF"
+        | "TTS_SECURE_CREDENTIAL_REF" => Some("TTS_API_KEY_ENV"),
+        _ => None,
+    }
+}
+
+fn is_ignored_key(key: &str) -> bool {
+    matches!(key.trim(), "TTS_API_KEY" | "LEGACY_CLOUD_API_KEY")
+}
+
+struct FileValue {
+    key: String,
+    value: String,
+    is_canonical: bool,
+    is_default: bool,
+}
+
+/// Whether a value is the safe default used by installers when backfilling a
+/// missing setting. Default-valued aliases must not hide a custom value merely
+/// because they appear later in the file.
+fn is_default_value(canonical: &str, value: &str) -> bool {
+    match canonical {
+        "LOCAL_VOICE" => value == DEFAULT_LOCAL_VOICE,
+        "LOCAL_SPEED" => value
+            .trim()
+            .parse::<f64>()
+            .map(|parsed| parsed == DEFAULT_LOCAL_SPEED)
+            .unwrap_or(false),
+        "SENTENCE_PAUSE" => value
+            .trim()
+            .parse::<i32>()
+            .map(|parsed| parsed == DEFAULT_SENTENCE_PAUSE)
+            .unwrap_or(false),
+        "STT_MODEL" => value == DEFAULT_STT_MODEL,
+        "STT_LANGUAGE" => value == DEFAULT_STT_LANGUAGE,
+        "STT_CLEANUP" => parse_bool(value) == Some(DEFAULT_STT_CLEANUP),
+        "STT_AI_CLEANUP" => parse_bool(value) == Some(DEFAULT_STT_AI_CLEANUP),
+        "STT_CLEANUP_MODEL" => value == DEFAULT_STT_CLEANUP_MODEL,
+        "SPEAK_HOTKEY" => parse_hotkey(value)
+            .map(|hotkey| hotkey == Hotkey::speak_default())
+            .unwrap_or(false),
+        "PAUSE_HOTKEY" => parse_hotkey(value)
+            .map(|hotkey| hotkey == Hotkey::pause_default())
+            .unwrap_or(false),
+        "DICTATE_HOTKEY" => parse_hotkey(value)
+            .map(|hotkey| hotkey == Hotkey::dictate_default())
+            .unwrap_or(false),
+        "TTS_PROVIDER" => value == DEFAULT_TTS_PROVIDER_ID,
+        "TTS_API_MODEL" => value == DEFAULT_TTS_API_MODEL || value == DEFAULT_TTS_MODEL,
+        "TTS_API_ENDPOINT" => value.is_empty() || value == DEFAULT_TTS_API_ENDPOINT,
+        "TTS_LANGUAGE" => value == "en",
+        "TTS_API_KEY_ENV" => value.is_empty() || value == DEFAULT_TTS_API_KEY_ENV,
+        _ => false,
+    }
 }
 
 /// The complete Quoth configuration.
@@ -118,7 +200,8 @@ pub struct Config {
     /// Selected provider ID, mirrored from `tts.provider_id` for the app shell.
     pub tts_provider: String,
     /// Flat HTTP adapter settings retained for the provider module's existing
-    /// `from_app_config` API. Loading and saving use the canonical `tts` value.
+    /// `from_app_config` API. These fields mirror the provider-neutral `tts`
+    /// values when loading and saving the canonical `TTS_API_*` keys.
     pub tts_api_endpoint: String,
     pub tts_api_model: String,
     pub tts_language: String,
@@ -141,7 +224,7 @@ impl Default for Config {
             tts: TtsSettings::default(),
             tts_provider: DEFAULT_TTS_PROVIDER_ID.into(),
             tts_api_endpoint: DEFAULT_TTS_API_ENDPOINT.into(),
-            tts_api_model: DEFAULT_TTS_MODEL.into(),
+            tts_api_model: DEFAULT_TTS_API_MODEL.into(),
             tts_language: "en".into(),
             tts_api_key_env: DEFAULT_TTS_API_KEY_ENV.into(),
             extra: BTreeMap::new(),
@@ -176,20 +259,42 @@ impl Config {
     }
 
     /// Load the standard per-user configuration and the process environment.
-    /// The app shell uses this infallible entry point; unreadable files fall
-    /// back to defaults. Use `try_load` when the error should be surfaced.
+    /// The app shell uses this infallible entry point. An unreadable or invalid
+    /// file must not prevent valid environment overrides from taking effect.
+    /// Use `try_load` when the error should be surfaced.
     pub fn load() -> Self {
-        Self::try_load().unwrap_or_default()
+        let mut config = Self::default();
+        if let Ok(input) = fs::read_to_string(default_config_path()) {
+            config.apply_file(&input);
+        }
+        config.apply_environment(env::vars());
+
+        // Keep valid file and environment settings when only the hotkey set is
+        // invalid. If another invalid value remains, fall back to a safe config
+        // with the environment overlaid rather than bypassing that overlay.
+        if config.validate().is_err() {
+            config.hotkeys = HotkeyConfig::default();
+        }
+        if config.validate().is_err() {
+            let mut fallback = Self::default();
+            fallback.apply_environment(env::vars());
+            fallback.hotkeys = HotkeyConfig::default();
+            fallback
+        } else {
+            config
+        }
     }
 
     /// Fallible form of `load` for callers that want to report I/O errors.
     pub fn try_load() -> Result<Self, ConfigError> {
-        Self::load_from(default_config_path())
+        Self::load_from_impl(default_config_path(), env::vars(), false)
     }
 
     /// Load a configuration file and overlay the process environment.
+    /// Unreadable files are treated like missing files so environment settings
+    /// still have their documented priority.
     pub fn load_from<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
-        Self::load_from_with_env(path, env::vars())
+        Self::load_from_impl(path, env::vars(), true)
     }
 
     /// Load a configuration file with an explicit environment overlay.
@@ -201,18 +306,39 @@ impl Config {
         K: AsRef<str>,
         V: AsRef<str>,
     {
+        Self::load_from_impl(path, environment, true)
+    }
+
+    fn load_from_impl<P, I, K, V>(
+        path: P,
+        environment: I,
+        ignore_io_errors: bool,
+    ) -> Result<Self, ConfigError>
+    where
+        P: AsRef<Path>,
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
         let mut config = Self::default();
         match fs::read_to_string(path.as_ref()) {
             Ok(input) => config.apply_file(&input),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if ignore_io_errors || error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
         config.apply_environment(environment);
+        config.validate().map_err(ConfigError::Validation)?;
         Ok(config)
     }
 
     /// Apply all lines from a legacy configuration file to this value.
+    ///
+    /// Installers append missing defaults under either a canonical key or one
+    /// of its legacy aliases. Canonical values win explicit conflicts, while a
+    /// non-default custom value survives a default-valued backfill in either
+    /// file order.
     pub fn apply_file(&mut self, input: &str) {
+        let mut selected: BTreeMap<String, FileValue> = BTreeMap::new();
         for line in input.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -228,66 +354,155 @@ impl Config {
             let Some(value) = parse_value(raw_value) else {
                 continue;
             };
-            self.apply(key, &value);
+            if is_ignored_key(key) {
+                continue;
+            }
+            if let Some(canonical) = canonical_key(key) {
+                // Use a clone to determine validity without changing the real
+                // config until the complete file has been considered.
+                let mut candidate = self.clone();
+                if !candidate.apply_checked(key, &value) {
+                    continue;
+                }
+                let is_canonical = key == canonical;
+                let is_default = is_default_value(canonical, &value);
+                let replace = match selected.get(canonical) {
+                    None => true,
+                    // Repeated uses of the same key retain the usual
+                    // last-valid-wins behavior.
+                    Some(current) if current.key == key => true,
+                    Some(current) if current.is_canonical != is_canonical => {
+                        if is_canonical {
+                            // A canonical default is only a backfill when the
+                            // legacy value is custom. Otherwise canonical wins.
+                            current.is_default || !is_default
+                        } else {
+                            // Likewise, a later custom legacy value can replace
+                            // an earlier canonical default.
+                            current.is_default && !is_default
+                        }
+                    }
+                    Some(current) => {
+                        // Different aliases with the same canonical status:
+                        // prefer a custom value over a default backfill.
+                        current.is_default && !is_default
+                    }
+                };
+                if replace {
+                    selected.insert(
+                        canonical.into(),
+                        FileValue {
+                            key: key.into(),
+                            value,
+                            is_canonical,
+                            is_default,
+                        },
+                    );
+                }
+            } else {
+                self.apply(key, &value);
+            }
+        }
+        for (_, selected) in selected {
+            self.apply(&selected.key, &selected.value);
         }
     }
 
     /// Apply one key/value pair.  Unknown keys are retained for a later save.
-    /// Invalid numbers, booleans, and hotkeys do not replace a valid setting.
+    /// Invalid values do not replace a valid setting.
     pub fn apply(&mut self, key: &str, value: &str) {
+        self.apply_checked(key, value);
+    }
+
+    fn apply_checked(&mut self, key: &str, value: &str) -> bool {
         let key = key.trim();
         if key.is_empty() {
-            return;
+            return false;
         }
         match key {
-            "LOCAL_VOICE" => self.local_voice = value.into(),
-            "LOCAL_SPEED" => {
-                if let Ok(parsed) = value.trim().parse::<f64>() {
-                    if parsed.is_finite() && parsed > 0.0 {
-                        self.local_speed = parsed;
-                    }
+            "LOCAL_VOICE" => {
+                if value.trim().is_empty() {
+                    return false;
                 }
+                self.local_voice = value.into();
+            }
+            "LOCAL_SPEED" => {
+                let Ok(parsed) = value.trim().parse::<f64>() else {
+                    return false;
+                };
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    return false;
+                }
+                self.local_speed = parsed;
             }
             "SENTENCE_PAUSE" => {
-                if let Ok(parsed) = value.trim().parse::<i32>() {
-                    if parsed >= 0 {
-                        self.sentence_pause = parsed;
-                    }
+                let Ok(parsed) = value.trim().parse::<i32>() else {
+                    return false;
+                };
+                if parsed < 0 {
+                    return false;
                 }
+                self.sentence_pause = parsed;
             }
-            "STT_MODEL" => self.stt_model = value.into(),
-            "STT_LANGUAGE" => self.stt_language = value.into(),
-            "STT_CLEANUP" => {
-                if let Some(parsed) = parse_bool(value) {
-                    self.stt_cleanup = parsed;
+            "STT_MODEL" => {
+                if value.trim().is_empty() {
+                    return false;
                 }
+                self.stt_model = value.into();
+            }
+            "STT_LANGUAGE" => {
+                if value.trim().is_empty() {
+                    return false;
+                }
+                self.stt_language = value.into();
+            }
+            "STT_CLEANUP" => {
+                let Some(parsed) = parse_bool(value) else {
+                    return false;
+                };
+                self.stt_cleanup = parsed;
             }
             "STT_AI_CLEANUP" => {
-                if let Some(parsed) = parse_bool(value) {
-                    self.stt_ai_cleanup = parsed;
-                }
+                let Some(parsed) = parse_bool(value) else {
+                    return false;
+                };
+                self.stt_ai_cleanup = parsed;
             }
-            "STT_CLEANUP_MODEL" => self.stt_cleanup_model = value.into(),
-            "READ_HOTKEY" | "SPEAK_HOTKEY" | "SPEECH_HOTKEY" => {
-                if let Ok(parsed) = parse_hotkey(value) {
-                    self.hotkeys.speak = parsed;
+            "STT_CLEANUP_MODEL" => {
+                if value.trim().is_empty() {
+                    return false;
                 }
+                self.stt_cleanup_model = value.into();
+            }
+            "READ_HOTKEY" | "SPEAK_HOTKEY" | "SPEECH_HOTKEY" => {
+                let Ok(parsed) = parse_hotkey(value) else {
+                    return false;
+                };
+                self.hotkeys.speak = parsed;
             }
             "PAUSE_HOTKEY" => {
-                if let Ok(parsed) = parse_hotkey(value) {
-                    self.hotkeys.pause = parsed;
-                }
+                let Ok(parsed) = parse_hotkey(value) else {
+                    return false;
+                };
+                self.hotkeys.pause = parsed;
             }
             "DICTATE_HOTKEY" => {
-                if let Ok(parsed) = parse_hotkey(value) {
-                    self.hotkeys.dictate = parsed;
-                }
+                let Ok(parsed) = parse_hotkey(value) else {
+                    return false;
+                };
+                self.hotkeys.dictate = parsed;
             }
             "TTS_PROVIDER" | "TTS_PROVIDER_ID" => {
+                if value.trim().is_empty() {
+                    return false;
+                }
                 self.tts.provider_id = value.into();
                 self.tts_provider = self.tts.provider_id.clone();
             }
             "TTS_MODEL" | "TTS_API_MODEL" => {
+                if value.trim().is_empty() {
+                    return false;
+                }
                 self.tts.model = value.into();
                 self.tts_api_model = self.tts.model.clone();
             }
@@ -296,6 +511,9 @@ impl Config {
                 self.tts_api_endpoint = self.tts.endpoint.clone();
             }
             "TTS_LANGUAGE" => {
+                if value.trim().is_empty() {
+                    return false;
+                }
                 self.tts.language = value.into();
                 self.tts_language = self.tts.language.clone();
             }
@@ -307,13 +525,14 @@ impl Config {
                 self.tts_api_key_env = value.into();
                 self.tts.credential_ref = nonempty(value);
             }
-            // A legacy API key is a secret, not a secure-store reference.  Do
+            // A legacy API key is a secret, not a secure-store reference. Do
             // not copy it into a newly written configuration file.
             "TTS_API_KEY" | "LEGACY_CLOUD_API_KEY" => {}
             _ => {
                 self.extra.insert(key.into(), value.into());
             }
         }
+        true
     }
 
     /// Overlay recognized environment variables.  Unknown environment
@@ -334,33 +553,7 @@ impl Config {
 
     /// Whether a key has a defined meaning in the Rust configuration.
     pub fn is_supported_key(key: &str) -> bool {
-        matches!(
-            key.trim(),
-            "LOCAL_VOICE"
-                | "LOCAL_SPEED"
-                | "SENTENCE_PAUSE"
-                | "STT_MODEL"
-                | "STT_LANGUAGE"
-                | "STT_CLEANUP"
-                | "STT_AI_CLEANUP"
-                | "STT_CLEANUP_MODEL"
-                | "READ_HOTKEY"
-                | "SPEAK_HOTKEY"
-                | "SPEECH_HOTKEY"
-                | "PAUSE_HOTKEY"
-                | "DICTATE_HOTKEY"
-                | "TTS_PROVIDER"
-                | "TTS_PROVIDER_ID"
-                | "TTS_MODEL"
-                | "TTS_API_MODEL"
-                | "TTS_ENDPOINT"
-                | "TTS_API_ENDPOINT"
-                | "TTS_LANGUAGE"
-                | "TTS_CREDENTIAL_REF"
-                | "TTS_API_KEY_REF"
-                | "TTS_SECURE_CREDENTIAL_REF"
-                | "TTS_API_KEY_ENV"
-        )
+        canonical_key(key).is_some() || is_ignored_key(key)
     }
 
     pub fn tts_settings(&self) -> &TtsSettings {
@@ -434,29 +627,29 @@ impl Config {
         } else {
             hotkey_to_legacy(&self.hotkeys.dictate)
         };
-        lines.push(format!("READ_HOTKEY=\"{}\"", escape_value(&speak)));
+        lines.push(format!("SPEAK_HOTKEY=\"{}\"", escape_value(&speak)));
         lines.push(format!("DICTATE_HOTKEY=\"{}\"", escape_value(&dictate)));
         lines.push(format!("PAUSE_HOTKEY=\"{}\"", escape_value(&pause)));
         lines.push(format!(
             "TTS_PROVIDER=\"{}\"",
             escape_value(&self.tts.provider_id)
         ));
-        lines.push(format!("TTS_MODEL=\"{}\"", escape_value(&self.tts.model)));
+        lines.push(format!(
+            "TTS_API_MODEL=\"{}\"",
+            escape_value(&self.tts.model)
+        ));
         lines.push(format!(
             "TTS_LANGUAGE=\"{}\"",
             escape_value(&self.tts.language)
         ));
         if !self.tts.endpoint.is_empty() {
             lines.push(format!(
-                "TTS_ENDPOINT=\"{}\"",
+                "TTS_API_ENDPOINT=\"{}\"",
                 escape_value(&self.tts.endpoint)
             ));
         }
         if let Some(reference) = &self.tts.credential_ref {
-            lines.push(format!(
-                "TTS_CREDENTIAL_REF=\"{}\"",
-                escape_value(reference)
-            ));
+            lines.push(format!("TTS_API_KEY_ENV=\"{}\"", escape_value(reference)));
         }
         for (key, value) in &self.extra {
             if !Self::is_supported_key(key) {
@@ -473,12 +666,16 @@ impl Config {
 
     /// Atomically save this configuration, creating parent directories as
     /// needed.  The temporary file lives beside the destination so rename is
-    /// atomic on the supported filesystems.
+    /// atomic on the supported filesystems.  Configuration and its containing
+    /// directory are owner-only on Unix, including when replacing an existing
+    /// file that was created with a more permissive mode.
     pub fn save_to<P: AsRef<Path>>(&self, path: P) -> Result<(), ConfigError> {
+        self.validate().map_err(ConfigError::Validation)?;
         let path = path.as_ref();
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
         if let Some(parent) = parent {
             fs::create_dir_all(parent)?;
+            set_owner_only_mode(parent, 0o700)?;
         }
 
         let file_name = path
@@ -524,12 +721,14 @@ impl Config {
         };
 
         let write_result = (|| -> io::Result<()> {
+            // Do not inherit a temporary file's umask or the old destination's
+            // permissions: either can leave a newly written secret-readable
+            // config accessible to group/other users.
+            set_owner_only_mode(&temporary_path, 0o600)?;
             file.write_all(self.to_legacy_string().as_bytes())?;
             file.sync_all()?;
-            if let Ok(metadata) = fs::metadata(path) {
-                fs::set_permissions(&temporary_path, metadata.permissions())?;
-            }
             fs::rename(&temporary_path, path)?;
+            set_owner_only_mode(path, 0o600)?;
             Ok(())
         })();
         if let Err(error) = write_result {
@@ -538,6 +737,20 @@ impl Config {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn set_owner_only_mode(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_mode(mode);
+    fs::set_permissions(path, permissions)
+}
+
+#[cfg(not(unix))]
+fn set_owner_only_mode(_path: &Path, _mode: u32) -> io::Result<()> {
+    Ok(())
 }
 
 /// Return `~/.config/quoth/config`, using the home directory from the
@@ -623,10 +836,6 @@ pub fn config_path() -> PathBuf {
 
 /// Parse either a readable hotkey or a legacy raw `keyCode:modifier` value.
 pub fn parse_hotkey(value: &str) -> Result<Hotkey, String> {
-    let value = value.trim();
-    if let Some(hotkey) = parse_legacy_hotkey(value) {
-        return Ok(hotkey);
-    }
     Hotkey::parse(value)
 }
 
@@ -658,135 +867,6 @@ pub fn legacy_modifier_bits(modifiers: Modifiers) -> u64 {
         raw |= NS_COMMAND;
     }
     raw
-}
-
-fn parse_legacy_hotkey(value: &str) -> Option<Hotkey> {
-    let mut parts = value.split(':');
-    let code = parts.next()?.trim().parse::<u16>().ok()?;
-    let raw = parts.next()?.trim().parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let modifiers = decode_legacy_modifiers(raw)?;
-    if modifiers.is_empty() {
-        return None;
-    }
-    Some(Hotkey::new(code, modifiers, key_name_for_code(code)))
-}
-
-fn decode_legacy_modifiers(raw: u64) -> Option<Modifiers> {
-    const NS_CONTROL: u64 = 1;
-    const NS_OPTION: u64 = 1 << 1;
-    const NS_SHIFT: u64 = 1 << 17;
-    const NS_COMMAND: u64 = 1 << 20;
-    // CGEventFlags used by some older event-tap code has different control
-    // and option bit positions.  Accept those values as well as NSEvent's.
-    const CG_CONTROL: u64 = 1 << 18;
-    const CG_OPTION: u64 = 1 << 19;
-
-    let high_bits = NS_SHIFT | NS_COMMAND | CG_CONTROL | CG_OPTION;
-    let mut modifiers = Modifiers::default();
-    if raw & high_bits != 0 {
-        if raw & (NS_CONTROL | CG_CONTROL) != 0 {
-            modifiers.insert(Modifiers::CONTROL);
-        }
-        if raw & (NS_OPTION | CG_OPTION) != 0 {
-            modifiers.insert(Modifiers::OPTION);
-        }
-        if raw & NS_SHIFT != 0 {
-            modifiers.insert(Modifiers::SHIFT);
-        }
-        if raw & NS_COMMAND != 0 {
-            modifiers.insert(Modifiers::COMMAND);
-        }
-    } else if raw <= u64::from(u8::MAX) {
-        // The compact representation is also useful to callers constructing
-        // values from Modifiers::bits().  Its low bits are unambiguous here.
-        modifiers = Modifiers::from_bits(raw as u8);
-    } else {
-        return None;
-    }
-    (!modifiers.is_empty()).then_some(modifiers)
-}
-
-fn key_name_for_code(code: u16) -> String {
-    let name = match code {
-        0 => "a",
-        1 => "s",
-        2 => "d",
-        3 => "f",
-        4 => "h",
-        5 => "g",
-        6 => "z",
-        7 => "x",
-        8 => "c",
-        9 => "v",
-        11 => "b",
-        12 => "q",
-        13 => "w",
-        14 => "e",
-        15 => "r",
-        16 => "y",
-        17 => "t",
-        18 => "1",
-        19 => "2",
-        20 => "3",
-        21 => "4",
-        22 => "6",
-        23 => "5",
-        24 => "=",
-        25 => "9",
-        26 => "7",
-        27 => "-",
-        28 => "8",
-        29 => "0",
-        30 => "]",
-        31 => "o",
-        32 => "u",
-        33 => "[",
-        34 => "i",
-        35 => "p",
-        37 => "l",
-        38 => "j",
-        39 => "'",
-        40 => "k",
-        41 => ";",
-        42 => "\\",
-        43 => ",",
-        44 => "/",
-        45 => "n",
-        46 => "m",
-        47 => ".",
-        48 => "tab",
-        49 => "space",
-        51 => "delete",
-        53 => "escape",
-        36 => "return",
-        76 => "keypad_return",
-        117 => "forwarddelete",
-        123 => "left",
-        124 => "right",
-        125 => "down",
-        126 => "up",
-        115 => "home",
-        119 => "end",
-        116 => "pageup",
-        121 => "pagedown",
-        122 => "f1",
-        120 => "f2",
-        99 => "f3",
-        118 => "f4",
-        96 => "f5",
-        97 => "f6",
-        98 => "f7",
-        100 => "f8",
-        101 => "f9",
-        109 => "f10",
-        103 => "f11",
-        111 => "f12",
-        _ => return format!("key_{code}"),
-    };
-    name.into()
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
@@ -1047,14 +1127,14 @@ mod tests {
              FUTURE_SETTING=keep\n",
         );
         let output = config.to_legacy_string();
-        assert_eq!(output.matches("READ_HOTKEY=").count(), 1);
-        assert!(!output.contains("SPEAK_HOTKEY="));
+        assert_eq!(output.matches("SPEAK_HOTKEY=").count(), 1);
+        assert!(!output.contains("READ_HOTKEY="));
         assert_eq!(output.matches("TTS_PROVIDER=").count(), 1);
         assert!(!output.contains("TTS_PROVIDER_ID="));
-        assert_eq!(output.matches("TTS_MODEL=").count(), 1);
-        assert!(!output.contains("TTS_API_MODEL="));
-        assert_eq!(output.matches("TTS_ENDPOINT=").count(), 1);
-        assert!(!output.contains("TTS_API_ENDPOINT="));
+        assert_eq!(output.matches("TTS_API_MODEL=").count(), 1);
+        assert!(!output.contains("TTS_MODEL="));
+        assert_eq!(output.matches("TTS_API_ENDPOINT=").count(), 1);
+        assert!(!output.contains("TTS_ENDPOINT="));
         assert!(output.contains("FUTURE_SETTING=\"keep\""));
     }
 

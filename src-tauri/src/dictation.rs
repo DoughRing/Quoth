@@ -24,6 +24,8 @@ pub struct DictationRequest {
     pub model: String,
     pub language: String,
     pub clean_fillers: bool,
+    pub ai_cleanup: bool,
+    pub cleanup_model: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,6 +197,8 @@ fn run_inner(
             "model": request.model,
             "language": request.language,
             "clean_fillers": request.clean_fillers,
+            "ai_cleanup": request.ai_cleanup,
+            "cleanup_model": request.cleanup_model,
         }),
     )?;
 

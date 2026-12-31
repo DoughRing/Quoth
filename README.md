@@ -119,7 +119,7 @@ Open **Voice Mixer…** in the **Text to Speech** section to blend any of these:
 2. To also remove its helper scripts, settings, the local Python environment, and the Accessibility/Microphone grants, paste this into Terminal:
 
    ```bash
-   rm -rf ~/.local/bin/{speak.sh,normalize.py,tts_server.py,stt_server.py,stt_clean.py,install-local.sh,uninstall.command,quoth-audio,.bundle-version} \
+   rm -rf ~/.local/bin/{speak.sh,normalize.py,tts_server.py,stt_server.py,stt_clean.py,install-local.sh,uninstall.command,quoth-audio,quoth-pasteboard,.bundle-version} \
           ~/.config/quoth ~/.local/share/quoth
    tccutil reset Accessibility com.quoth.app
    tccutil reset Microphone com.quoth.app

@@ -7,6 +7,10 @@ import AVFoundation
 import CoreAudio
 import Foundation
 
+// Ignore SIGUSR1 immediately so an early hotkey signal cannot terminate the process.
+// play-queue installs its DispatchSource handler before starting the stdin reader.
+signal(SIGUSR1, SIG_IGN)
+
 func getDefaultOutputDevice() -> AudioDeviceID? {
     var deviceID: AudioDeviceID = kAudioObjectUnknown
     var size = UInt32(MemoryLayout<AudioDeviceID>.size)
@@ -61,7 +65,8 @@ func unmute() -> Bool {
 // Writes STATUS_FILE with: epoch\nduration\noffset\nsent_len\n
 
 private struct PlayItem {
-    let player: AVAudioPlayer
+    let player: AVAudioPlayer?  // nil when opening or preparation failed
+    let duration: Double        // zero for an item that cannot be prepared
     let epoch: String
     let offset: String
     let sentLen: String
@@ -84,15 +89,27 @@ class QueuePlayer: NSObject, AVAudioPlayerDelegate {
                 guard parts.count >= 5 else { continue }
                 let path = String(parts[0])
                 let url = URL(fileURLWithPath: path)
-                guard let p = try? AVAudioPlayer(contentsOf: url) else {
-                    fputs("ERROR: cannot open \(path)\n", stderr)
-                    continue
-                }
-                p.delegate = self
-                p.prepareToPlay()
                 let pauseMs = parts.count >= 6 ? (Int(parts[5]) ?? 0) : 0
+                var player: AVAudioPlayer?
+                var duration = 0.0
+                do {
+                    let p = try AVAudioPlayer(contentsOf: url)
+                    p.delegate = self
+                    if p.prepareToPlay() && p.duration > 0 {
+                        player = p
+                        duration = p.duration
+                    } else {
+                        p.delegate = nil
+                        fputs("ERROR: cannot prepare \(path)\n", stderr)
+                    }
+                } catch {
+                    fputs("ERROR: cannot open \(path)\n", stderr)
+                }
+                // Keep failed items in the queue so their DONE lines cannot jump
+                // ahead of earlier valid items.
                 let item = PlayItem(
-                    player: p,
+                    player: player,
+                    duration: duration,
                     epoch: String(parts[1]),
                     offset: String(parts[2]),
                     sentLen: String(parts[3]),
@@ -100,8 +117,9 @@ class QueuePlayer: NSObject, AVAudioPlayerDelegate {
                     pauseMs: pauseMs
                 )
                 DispatchQueue.main.async { [self] in
-                    // Print duration immediately so bash can generate the next sentence
-                    print(String(format: "%.3f", p.duration))
+                    // Print duration immediately so bash can generate the next sentence.
+                    // Failed items use 0.000 but still unblock the reader.
+                    print(String(format: "%.3f", item.duration))
                     fflush(stdout)
                     self.queue.append(item)
                     if !self.playing { self.playNext() }
@@ -115,36 +133,63 @@ class QueuePlayer: NSObject, AVAudioPlayerDelegate {
     }
 
     private func playNext() {
-        guard !queue.isEmpty else {
-            current = nil
-            currentItem = nil
-            playing = false
-            if !stdinOpen { CFRunLoopStop(CFRunLoopGetMain()) }
+        while true {
+            guard !queue.isEmpty else {
+                current = nil
+                currentItem = nil
+                playing = false
+                if !stdinOpen { CFRunLoopStop(CFRunLoopGetMain()) }
+                return
+            }
+            playing = true
+            let item = queue.removeFirst()
+            current = item.player  // retain while playing (delegate is weak)
+            currentItem = item     // metadata for pause/resume status rewrites
+
+            guard let player = item.player else {
+                // An item that could not be prepared still gets its DONE line.
+                // Continue in this loop to preserve the input queue order.
+                writeStatus(item, pausedTime: -1)
+                printDone()
+                continue
+            }
+
+            let startPlaying = { [self] in
+                // Hold silently if paused so the sentence begins exactly on resume.
+                writeStatus(item, pausedTime: paused ? 0 : -1)
+                if paused { return }
+                if !player.play() {
+                    finishCurrent(player: player)
+                }
+            }
+
+            let delay = Double(item.pauseMs) / 1000.0
+            if delay > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: startPlaying)
+            } else {
+                startPlaying()
+            }
             return
-        }
-        playing = true
-        let item = queue.removeFirst()
-        current = item.player  // retain while playing (delegate is weak)
-        currentItem = item     // metadata for pause/resume status rewrites
-
-        let startPlaying = { [self] in
-            // Hold silently if paused so the sentence begins exactly on resume.
-            writeStatus(item, pausedTime: paused ? 0 : -1)
-            if !paused { item.player.play() }
-        }
-
-        let delay = Double(item.pauseMs) / 1000.0
-        if delay > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: startPlaying)
-        } else {
-            startPlaying()
         }
     }
 
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+    private func printDone() {
         print("DONE")
         fflush(stdout)
+    }
+
+    private func finishCurrent(player: AVAudioPlayer) {
+        // A failed play() can be followed by a late delegate callback.  Only
+        // complete the item that is actually current.
+        guard let item = currentItem, let currentPlayer = item.player, currentPlayer === player else {
+            return
+        }
+        printDone()
         playNext()
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        finishCurrent(player: player)
     }
 
     // ── Pause / resume ───────────────────────────────────────────────
@@ -155,21 +200,23 @@ class QueuePlayer: NSObject, AVAudioPlayerDelegate {
     // so the app's wall-clock progress estimate stays accurate afterwards.
     func togglePause() {
         paused.toggle()
-        guard let item = currentItem else { return }  // nothing loaded yet
+        guard let item = currentItem, let player = item.player else { return }  // nothing loaded yet
         if paused {
-            item.player.pause()
-            writeStatus(item, pausedTime: item.player.currentTime)
+            player.pause()
+            writeStatus(item, pausedTime: player.currentTime)
         } else {
-            let virtualStart = Date().timeIntervalSince1970 - item.player.currentTime
+            let virtualStart = Date().timeIntervalSince1970 - player.currentTime
             writeStatus(item, pausedTime: -1, epochOverride: virtualStart)
-            item.player.play()
+            if !player.play() {
+                finishCurrent(player: player)
+            }
         }
     }
 
     private func writeStatus(_ item: PlayItem, pausedTime: Double, epochOverride: Double? = nil) {
         let epoch = epochOverride.map { String(format: "%.3f", $0) } ?? item.epoch
         let status = "\(epoch)\n"
-            + "\(String(format: "%.3f", item.player.duration))\n"
+            + "\(String(format: "%.3f", item.duration))\n"
             + "\(item.offset)\n\(item.sentLen)\n"
             + "\(String(format: "%.3f", pausedTime))\n"
         try? status.write(toFile: item.statusFile, atomically: true, encoding: .utf8)
@@ -180,14 +227,14 @@ func runPlayQueue() -> Never {
     signal(SIGTERM) { _ in exit(0) }
     signal(SIGINT) { _ in exit(0) }
     let qp = QueuePlayer()
-    qp.start()
 
     // SIGUSR1 → toggle pause/resume.  Serviced on the main queue (drained by the
     // run loop below) so the handler can safely touch AVAudioPlayer + write files.
-    signal(SIGUSR1, SIG_IGN)
+    // Install the source before the stdin reader can produce audio callbacks.
     let pauseSignal = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
     pauseSignal.setEventHandler { qp.togglePause() }
     pauseSignal.resume()
+    qp.start()
 
     CFRunLoopRun()
     _ = pauseSignal  // keep the source alive for the run loop's lifetime

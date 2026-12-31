@@ -41,6 +41,7 @@ fi
 
 PASS=0
 FAIL=0
+MATCHED_SECTIONS=0
 _SKIP_SECTION=false
 
 # Isolate tests from any real running TTS daemon
@@ -103,7 +104,10 @@ section() {
     if [ -n "$FILTER" ]; then
         _section_lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
         case "$_section_lower" in
-            *"$_FILTER_LOWER"*|*"$_FILTER_STEM"*) _SKIP_SECTION=false ;;
+            *"$_FILTER_LOWER"*|*"$_FILTER_STEM"*)
+                _SKIP_SECTION=false
+                MATCHED_SECTIONS=$((MATCHED_SECTIONS + 1))
+                ;;
             *) _SKIP_SECTION=true; return 0 ;;
         esac
     fi
@@ -503,7 +507,7 @@ check "no backend choice dialog / mapping" \
     "no" "$(grep -q '_CFG_BACKEND\|Legacy Cloud Only\|Legacy Cloud will be used' "$SCRIPT_DIR/install.command" && echo "yes" || echo "no")"
 
 check "no API key prompt/validation/Keychain storage" \
-    "no" "$(grep -q 'validate_api_key\|prompt_api_key\|LEGACY_CLOUD_API_KEY\|v1/user/subscription\|add-generic-password' "$SCRIPT_DIR/install.command" && echo "yes" || echo "no")"
+    "no" "$(grep -q 'validate_api_key\|prompt_api_key\|v1/user/subscription\|add-generic-password' "$SCRIPT_DIR/install.command" && echo "yes" || echo "no")"
 
 check "installs local TTS unconditionally" \
     "yes" "$(grep -q 'bash "\$SCRIPT_DIR/install-local.sh"' "$SCRIPT_DIR/install.command" && echo "yes" || echo "no")"
@@ -530,10 +534,14 @@ check "bash syntax valid" "0" "$(bash -n "$SCRIPT_DIR/uninstall.command" 2>/dev/
 check "uninstall.command: no Keychain API key removal" \
     "no" "$(grep -qi 'Keychain\|generic-password\|LEGACY_CLOUD_API_KEY\|api key' "$SCRIPT_DIR/uninstall.command" && echo "yes" || echo "no")"
 
-for _f in speak.sh tts_server.py stt_server.py stt_clean.py normalize.py install-local.sh uninstall.command quoth-audio; do
+for _f in speak.sh tts_server.py stt_server.py stt_clean.py normalize.py install-local.sh uninstall.command quoth-audio quoth-pasteboard; do
     check "uninstall.command removes $_f" \
         "yes" "$(grep -q "rm -f.*$_f" "$SCRIPT_DIR/uninstall.command" && echo "yes" || echo "no")"
 done
+check "uninstall.command honors QUOTH_BIN_DIR" \
+    "yes" "$(grep -q 'QUOTH_BIN_DIR' "$SCRIPT_DIR/uninstall.command" && echo "yes" || echo "no")"
+check "uninstall.command honors QUOTH_DATA_DIR" \
+    "yes" "$(grep -q 'QUOTH_DATA_DIR' "$SCRIPT_DIR/uninstall.command" && echo "yes" || echo "no")"
 check "uninstall.command: does not remove llm_clean.py" \
     "no" "$(grep -q 'llm_clean\.py' "$SCRIPT_DIR/uninstall.command" && echo "yes" || echo "no")"
 check "uninstall.command: does not remove llm_server.py" \
@@ -788,7 +796,7 @@ check "install-local.sh upgrades existing venvs from phonemizer to phonemizer-fo
 # Local-only config handling
 _STRIP_BLOCK=$(awk '/while IFS= read -r line; do/{f=1} f{print} f&&/done < "\$_CONFIG"/{exit}' "$SCRIPT_DIR/install-local.sh")
 check "install-local.sh strips legacy cloud keys from existing config" \
-    "yes" "$(echo "$_STRIP_BLOCK" | grep -q 'TTS_BACKEND=\*|TTS_BACKENDS_INSTALLED=\*|VOICE_ID=\*|MODEL_ID=\*|STABILITY=\*|SIMILARITY_BOOST=\*|STYLE=\*|USE_SPEAKER_BOOST=\*|SPEED=\*' && echo "yes" || echo "no")"
+    "yes" "$(echo "$_STRIP_BLOCK" | grep -q 'TTS_BACKEND\|TTS_BACKENDS_INSTALLED\|VOICE_ID\|MODEL_ID\|STABILITY\|SIMILARITY_BOOST\|STYLE\|USE_SPEAKER_BOOST\|SPEED' && echo "yes" || echo "no")"
 
 check "install-local.sh strips legacy LLM_*/OLLAMA_* keys from existing config" \
     "yes" "$(echo "$_STRIP_BLOCK" | grep -q 'LLM_' && echo "$_STRIP_BLOCK" | grep -q 'OLLAMA_' && echo "yes" || echo "no")"
@@ -1224,7 +1232,7 @@ check "install.command has no 3-way backend choice dialog" \
     "no" "$(grep -q 'Legacy Cloud Only.*Both.*Local Only\|_CFG_BACKEND\|BACKEND_CHOICE' "$SCRIPT_DIR/install.command" && echo "yes" || echo "no")"
 
 check "install.command has no API key validation/prompt" \
-    "no" "$(grep -q 'validate_api_key\|prompt_api_key\|v1/user/subscription\|LEGACY_CLOUD_API_KEY' "$SCRIPT_DIR/install.command" && echo "yes" || echo "no")"
+    "no" "$(grep -q 'validate_api_key\|prompt_api_key\|v1/user/subscription' "$SCRIPT_DIR/install.command" && echo "yes" || echo "no")"
 
 check "install.command has no API-key Keychain storage" \
     "no" "$(grep -q 'add-generic-password\|delete-generic-password' "$SCRIPT_DIR/install.command" && echo "yes" || echo "no")"
@@ -1286,7 +1294,7 @@ check "install.command config has no LLM_CLEANUP/LLM_BACKEND values" \
 
 _STRIP_BLOCK=$(awk '/while IFS= read -r line; do/{f=1} f{print} f&&/done < "\$_EXISTING_CONFIG"/{exit}' "$SCRIPT_DIR/install.command")
 check "install.command reinstall strips all legacy cloud keys" \
-    "yes" "$(echo "$_STRIP_BLOCK" | grep -q 'TTS_BACKEND=\*|TTS_BACKENDS_INSTALLED=\*|VOICE_ID=\*|MODEL_ID=\*|STABILITY=\*|SIMILARITY_BOOST=\*|STYLE=\*|USE_SPEAKER_BOOST=\*|SPEED=\*' && echo "yes" || echo "no")"
+    "yes" "$(echo "$_STRIP_BLOCK" | grep -q 'TTS_BACKEND\|TTS_BACKENDS_INSTALLED\|VOICE_ID\|MODEL_ID\|STABILITY\|SIMILARITY_BOOST\|STYLE\|USE_SPEAKER_BOOST\|SPEED' && echo "yes" || echo "no")"
 
 check "install.command reinstall strips legacy LLM_*/OLLAMA_* keys" \
     "yes" "$(echo "$_STRIP_BLOCK" | grep -q 'LLM_' && echo "$_STRIP_BLOCK" | grep -q 'OLLAMA_' && echo "yes" || echo "no")"
@@ -1429,7 +1437,7 @@ check "native build error sanitized before osascript" \
 
 # API-key Keychain storage is gone (signing keychain remains for code signing only)
 check "no API-key Keychain storage" \
-    "no" "$(grep -q 'add-generic-password\|delete-generic-password\|LEGACY_CLOUD_API_KEY' "$SCRIPT_DIR/install.command" && echo "yes" || echo "no")"
+    "no" "$(grep -q 'add-generic-password\|delete-generic-password' "$SCRIPT_DIR/install.command" && echo "yes" || echo "no")"
 
 # open $APP_BUNDLE must have || true
 check "open app bundle has || true" \
@@ -1537,6 +1545,7 @@ LOCAL_VOICE="am_adam"
 LOCAL_SPEED="1.2"
 SENTENCE_PAUSE="250"
 STT_MODEL="parakeet-v2"
+export STT_CLEANUP_MODEL="custom-cleanup-model"
 SIMCFG
 
 _SIM_OUT=$(mktemp)
@@ -1549,18 +1558,22 @@ _has_stt_cleanup=false
 _has_stt_ai_cleanup=false
 _has_stt_cleanup_model=false
 while IFS= read -r line; do
-    case "$line" in
-        TTS_BACKEND=*|TTS_BACKENDS_INSTALLED=*|VOICE_ID=*|MODEL_ID=*|STABILITY=*|SIMILARITY_BOOST=*|STYLE=*|USE_SPEAKER_BOOST=*|SPEED=*|LLM_*=*|OLLAMA_*=*)
+    _config_key=""
+    if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*= ]]; then
+        _config_key="${BASH_REMATCH[2]}"
+    fi
+    case "$_config_key" in
+        TTS_BACKEND|TTS_BACKENDS_INSTALLED|VOICE_ID|MODEL_ID|STABILITY|SIMILARITY_BOOST|STYLE|USE_SPEAKER_BOOST|SPEED|LLM_*|OLLAMA_*)
             ;;
-        LOCAL_VOICE=*)        _has_local_voice=true;        printf '%s\n' "$line" ;;
-        LOCAL_SPEED=*)        _has_local_speed=true;        printf '%s\n' "$line" ;;
-        SENTENCE_PAUSE=*)     _has_sentence_pause=true;     printf '%s\n' "$line" ;;
-        STT_MODEL=*)          _has_stt_model=true;          printf '%s\n' "$line" ;;
-        STT_LANGUAGE=*)       _has_stt_language=true;       printf '%s\n' "$line" ;;
-        STT_CLEANUP=*)        _has_stt_cleanup=true;        printf '%s\n' "$line" ;;
-        STT_AI_CLEANUP=*)     _has_stt_ai_cleanup=true;     printf '%s\n' "$line" ;;
-        STT_CLEANUP_MODEL=*)  _has_stt_cleanup_model=true;  printf '%s\n' "$line" ;;
-        *)                    printf '%s\n' "$line" ;;
+        LOCAL_VOICE)        _has_local_voice=true;        printf '%s\n' "$line" ;;
+        LOCAL_SPEED)        _has_local_speed=true;        printf '%s\n' "$line" ;;
+        SENTENCE_PAUSE)     _has_sentence_pause=true;     printf '%s\n' "$line" ;;
+        STT_MODEL)          _has_stt_model=true;          printf '%s\n' "$line" ;;
+        STT_LANGUAGE)       _has_stt_language=true;       printf '%s\n' "$line" ;;
+        STT_CLEANUP)        _has_stt_cleanup=true;        printf '%s\n' "$line" ;;
+        STT_AI_CLEANUP)     _has_stt_ai_cleanup=true;     printf '%s\n' "$line" ;;
+        STT_CLEANUP_MODEL)  _has_stt_cleanup_model=true;  printf '%s\n' "$line" ;;
+        *)                  printf '%s\n' "$line" ;;
     esac
 done < "$_SIM_CONFIG" > "$_SIM_OUT"
 $_has_local_voice        || printf 'LOCAL_VOICE="bf_lily"\n' >> "$_SIM_OUT"
@@ -1587,8 +1600,10 @@ check "§9 sim: missing STT_LANGUAGE backfilled to en" \
     "en" "$(grep '^STT_LANGUAGE=' "$_SIM_OUT" | cut -d'"' -f2)"
 check "§9 sim: missing STT_AI_CLEANUP backfilled to off" \
     "off" "$(grep '^STT_AI_CLEANUP=' "$_SIM_OUT" | cut -d'"' -f2)"
-check "§9 sim: missing STT_CLEANUP_MODEL backfilled to gemma" \
-    "mlx-community/gemma-3-12b-it-qat-4bit" "$(grep '^STT_CLEANUP_MODEL=' "$_SIM_OUT" | cut -d'"' -f2)"
+check "§9 sim: export STT_CLEANUP_MODEL preserved" \
+    "custom-cleanup-model" "$(grep 'STT_CLEANUP_MODEL=' "$_SIM_OUT" | cut -d'"' -f2)"
+check "§9 sim: no default cleanup model backfill" \
+    "0" "$(grep -c '^STT_CLEANUP_MODEL="mlx-community/gemma-3-12b-it-qat-4bit"' "$_SIM_OUT" || true)"
 rm -f "$_SIM_CONFIG" "$_SIM_OUT"
 
 # §12: No set +e / set -e toggles — uses if/else for error handling
@@ -7127,6 +7142,72 @@ fi
 
 fi
 
+# ── Rust regression tests ────────────────────────────────────────
+# Run the integration targets in one Cargo invocation.  This avoids a second
+# full Cargo build while keeping the section independently filterable.
+section "Rust integration regressions"
+if ! $_SKIP_SECTION; then
+    _TAURI_DIR="$SCRIPT_DIR/src-tauri"
+    _CARGO_TESTS=()
+    for _test in preprocess_regression config_hotkey_regressions deployment updater_core config_privacy; do
+        if [ -f "$_TAURI_DIR/tests/$_test.rs" ]; then
+            _CARGO_TESTS+=(--test "$_test")
+        else
+            printf "  SKIP  Rust regression target %s not present\n" "$_test"
+        fi
+    done
+
+    if [ "${#_CARGO_TESTS[@]}" -eq 0 ]; then
+        printf "  SKIP  Rust regression targets not present\n"
+    elif ! command -v cargo &>/dev/null; then
+        printf "  SKIP  cargo not installed\n"
+    else
+        _CARGO_LOG=$(mktemp "${TMPDIR:-/tmp}/quoth_cargo_regressions_XXXXXXXXXX")
+        _CARGO_STATUS=0
+        (cd "$_TAURI_DIR" && cargo test "${_CARGO_TESTS[@]}") >"$_CARGO_LOG" 2>&1 || _CARGO_STATUS=$?
+        check "Rust integration regression tests pass" "0" "$_CARGO_STATUS"
+        if [ "$_CARGO_STATUS" -ne 0 ]; then
+            sed 's/^/        /' "$_CARGO_LOG"
+        fi
+        rm -f "$_CARGO_LOG"
+    fi
+fi
+
+# ── Python STT regression tests ──────────────────────────────────
+section "Python STT regression tests"
+if ! $_SKIP_SECTION; then
+    _STT_TESTS=()
+    for _stt_test in test_stt_regressions.py test_stt_language_fallback.py; do
+        if [ -f "$SCRIPT_DIR/tests/$_stt_test" ]; then
+            _STT_TESTS+=("tests/$_stt_test")
+        else
+            printf "  SKIP  Python STT regression target %s not present\n" "$_stt_test"
+        fi
+    done
+    if [ "${#_STT_TESTS[@]}" -eq 0 ]; then
+        printf "  SKIP  Python STT regression tests not present\n"
+    else
+        # The STT helpers import numpy, which is not installed in system Python.
+        # Prefer the repo-local development venv and make the fallback explicit.
+        _STT_PYTHON="$DEV_VENV/bin/python3"
+        if [ -x "$_STT_PYTHON" ]; then
+            printf "  Using project venv Python: %s\n" "$_STT_PYTHON"
+        else
+            _STT_PYTHON=python3
+            printf "  Project venv Python unavailable; falling back to %s (numpy required)\n" "$_STT_PYTHON"
+        fi
+
+        _STT_LOG=$(mktemp "${TMPDIR:-/tmp}/quoth_stt_regressions_XXXXXXXXXX")
+        _STT_STATUS=0
+        (cd "$SCRIPT_DIR" && "$_STT_PYTHON" -m unittest "${_STT_TESTS[@]}") >"$_STT_LOG" 2>&1 || _STT_STATUS=$?
+        check "Python STT regression tests pass" "0" "$_STT_STATUS"
+        if [ "$_STT_STATUS" -ne 0 ]; then
+            sed 's/^/        /' "$_STT_LOG"
+        fi
+        rm -f "$_STT_LOG"
+    fi
+fi
+
 # ── Standalone release regressions ───────────────────────────────
 section "Standalone release regressions"
 if ! $_SKIP_SECTION; then
@@ -7141,6 +7222,11 @@ if ! $_SKIP_SECTION; then
 fi
 
 # ── Summary ──────────────────────────────────────────────────────
+
+if [ -n "$FILTER" ] && [ "$MATCHED_SECTIONS" -eq 0 ]; then
+    printf "  FAIL  no sections matched filter: %s\n" "$FILTER"
+    FAIL=$((FAIL + 1))
+fi
 
 printf "\n────────────────────────────────────────────\n"
 printf "  %d passed, %d failed\n\n" "$PASS" "$FAIL"

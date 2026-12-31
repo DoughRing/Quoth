@@ -785,12 +785,14 @@ def _postprocess(out):
     return re.sub(r"\s+", " ", _strip_wrapping(out)).strip()
 
 
-def clean_dictation(text: str, vocab: list[str] | None = None) -> str:
+def clean_dictation(
+    text: str, vocab: list[str] | None = None, model_id: str | None = None
+) -> str:
     """Optional LLM cleanup pass for a final dictation transcript.
 
     Blank input is returned unchanged.  Otherwise loads the cleanup model
-    lazily (cached in module globals; env STT_CLEANUP_MODEL, default
-    DEFAULT_MODEL), renders system+user chat with DICTATION_SYSTEM_PROMPT and
+    lazily (cached in module globals; explicit model_id, env STT_CLEANUP_MODEL,
+    or default DEFAULT_MODEL), renders system+user chat with DICTATION_SYSTEM_PROMPT and
     the user message from _build_user_message(), generates greedily
     (temperature 0, max tokens ~2.5x input words), post-processes (strips
     preamble/quotes/tags, collapses whitespace), and checks the result with
@@ -802,9 +804,12 @@ def clean_dictation(text: str, vocab: list[str] | None = None) -> str:
     last_error = None
     if not text or not text.strip():
         return text if text else ""
-    fallback = remove_fillers(text)
+    # Filler-only input can clean to an empty string.  Keep the original
+    # transcript rather than losing a non-empty dictation on either fallback
+    # path (model exceptions and sanity-guard rejections).
+    fallback = remove_fillers(text) or text
     try:
-        model, tokenizer = load_model()
+        model, tokenizer = load_model(model_id)
         user = _build_user_message(text, vocab)
         prompt = _render_prompt(tokenizer, DICTATION_SYSTEM_PROMPT, user)
 

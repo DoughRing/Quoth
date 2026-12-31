@@ -18,16 +18,55 @@ _ENV_SENTENCE_PAUSE="${SENTENCE_PAUSE:-}"
 _CONFIG="$HOME/.config/quoth/config"
 [ -f "$_CONFIG" ] && source "$_CONFIG"
 
-# Priority: environment variable > config file > hardcoded default.
-LOCAL_VOICE="${_ENV_LOCAL_VOICE:-${LOCAL_VOICE:-bf_lily}}"
-LOCAL_SPEED="${_ENV_LOCAL_SPEED:-${LOCAL_SPEED:-1.0}}"
-SENTENCE_PAUSE="${_ENV_SENTENCE_PAUSE:-${SENTENCE_PAUSE:-400}}"
+# Keep daemon sockets, logs, and the Python environment in one configurable
+# runtime root.  The Rust app and both Python daemons honor the same override.
+QUOTH_DATA_DIR="${QUOTH_DATA_DIR:-$HOME/.local/share/quoth}"
+QUOTH_BIN_DIR="${QUOTH_BIN_DIR:-$HOME/.local/bin}"
+export QUOTH_DATA_DIR QUOTH_BIN_DIR
+
+# Keep the file values separate from the environment overlay. A malformed
+# environment value must fall back to a valid file value, not to a hardcoded
+# default that silently discards the user's setting.
+_FILE_LOCAL_VOICE="${LOCAL_VOICE:-bf_lily}"
+_FILE_LOCAL_SPEED="${LOCAL_SPEED:-1.0}"
+_FILE_SENTENCE_PAUSE="${SENTENCE_PAUSE:-400}"
 
 # ── Validate numeric config values ───────────────────────────────
-# Prevents malformed JSON if config is manually edited with bad values.
-_validate_num() { [[ "$2" =~ ^[0-9]*\.?[0-9]+$ ]] && echo "$2" || echo "$3"; }
-LOCAL_SPEED=$(_validate_num LOCAL_SPEED "$LOCAL_SPEED" "1.0")
-SENTENCE_PAUSE=$(_validate_num SENTENCE_PAUSE "$SENTENCE_PAUSE" "400")
+# Speed must be positive: zero would make the inverse-speed pause divide by zero.
+# Keep the established validator name and key-specific calls for shell consumers.
+_validate_num() {
+    local key="$1" value="$2" fallback="$3"
+    case "$key" in
+        LOCAL_SPEED)
+            if [[ "$value" =~ ^[0-9]*\.?[0-9]+$ ]] && [[ "$value" =~ [1-9] ]]; then
+                echo "$value"
+            else
+                echo "$fallback"
+            fi
+            ;;
+        SENTENCE_PAUSE)
+            if [[ "$value" =~ ^[0-9]+$ ]]; then
+                echo "$value"
+            else
+                echo "$fallback"
+            fi
+            ;;
+        *)
+            if [[ "$value" =~ ^[0-9]*\.?[0-9]+$ ]]; then
+                echo "$value"
+            else
+                echo "$fallback"
+            fi
+            ;;
+    esac
+}
+_FILE_LOCAL_SPEED=$(_validate_num LOCAL_SPEED "$_FILE_LOCAL_SPEED" "1.0")
+_FILE_SENTENCE_PAUSE=$(_validate_num SENTENCE_PAUSE "$_FILE_SENTENCE_PAUSE" "400")
+
+# Priority: valid environment variable > valid config file > hardcoded default.
+LOCAL_VOICE="${_ENV_LOCAL_VOICE:-$_FILE_LOCAL_VOICE}"
+LOCAL_SPEED=$(_validate_num LOCAL_SPEED "${_ENV_LOCAL_SPEED:-$_FILE_LOCAL_SPEED}" "$_FILE_LOCAL_SPEED")
+SENTENCE_PAUSE=$(_validate_num SENTENCE_PAUSE "${_ENV_SENTENCE_PAUSE:-$_FILE_SENTENCE_PAUSE}" "$_FILE_SENTENCE_PAUSE")
 
 # ── Toggle: stop playback if already running ───────────────────────
 PID_FILE="${TMPDIR:-/tmp}/quoth_tts.pid"
@@ -91,7 +130,7 @@ TEXT=$(printf '%s' "$TEXT" | iconv -f UTF-8 -t UTF-8//IGNORE)
 # Cleans artifacts from PDF copy-paste so TTS engines read text naturally.
 # Uses normalize.py (venv python + ftfy); falls back to bash sed if absent.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VENV_PYTHON="${VENV_PYTHON:-$HOME/.local/share/quoth/venv/bin/python3}"
+VENV_PYTHON="${VENV_PYTHON:-$QUOTH_DATA_DIR/venv/bin/python3}"
 normalize_text() {
     local result
     if [ -x "$VENV_PYTHON" ] && \
@@ -107,7 +146,7 @@ TEXT=$(normalize_text "$TEXT")
 # ── Locate quoth-audio CLI ──────────────────────────────────────
 # Used for both the mute check (below) and the audio queue player (later).
 _AUDIO_TOOL="$SCRIPT_DIR/quoth-audio"
-[ -x "$_AUDIO_TOOL" ] || _AUDIO_TOOL="$HOME/.local/bin/quoth-audio"
+[ -x "$_AUDIO_TOOL" ] || _AUDIO_TOOL="$QUOTH_BIN_DIR/quoth-audio"
 
 # ── Mute check ────────────────────────────────────────────────────
 # When launched from Quoth.app, the mute check is done in-process via
@@ -293,13 +332,15 @@ for p in parts:
 # memory for near-instant response.  Falls back to direct invocation if
 # the daemon is unavailable.
 
-LOG_FILE="$HOME/.local/share/quoth/tts.log"
+LOG_FILE="$QUOTH_DATA_DIR/tts.log"
 mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
-TTS_SOCK="${TTS_SOCK:-$HOME/.local/share/quoth/tts.sock}"
+TTS_SOCK="${TTS_SOCK:-$QUOTH_DATA_DIR/tts.sock}"
+export TTS_SOCK
 # Written by tts_server.py when it refuses to start (e.g. its Kokoro patches
 # no longer apply to the installed mlx-audio).  Lets the failure dialog name
 # the real cause instead of guessing.
-TTS_FATAL_FILE="${TTS_FATAL_FILE:-$HOME/.local/share/quoth/tts_fatal}"
+TTS_FATAL_FILE="${TTS_FATAL_FILE:-$QUOTH_DATA_DIR/tts_fatal}"
+export TTS_FATAL_FILE
 
 # Start the TTS daemon if not already running.
 # The daemon uses flock internally — if another daemon is already running,

@@ -6,12 +6,18 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+QUOTH_DATA_DIR="${QUOTH_DATA_DIR:-$HOME/.local/share/quoth}"
+QUOTH_BIN_DIR="${QUOTH_BIN_DIR:-$HOME/.local/bin}"
+export QUOTH_DATA_DIR QUOTH_BIN_DIR
+_VENV_DIR="$QUOTH_DATA_DIR/venv"
+export VENV_DIR="$_VENV_DIR"
+
 # Strip macOS quarantine flag from downloaded files.  Without this,
 # xcrun swiftc may fail to read source files in protected directories
 # like ~/Downloads (macOS tags everything from a .zip with quarantine).
 xattr -dr com.apple.quarantine "$SCRIPT_DIR" 2>/dev/null || true
 
-INSTALL_DIR="$HOME/.local/bin"
+INSTALL_DIR="$QUOTH_BIN_DIR"
 SERVICES_DIR="$HOME/Library/Services"
 WORKFLOW_NAME="Speak Selection.workflow"
 
@@ -74,6 +80,20 @@ _set_plist() {
     local plist="$1" key="$2" type="$3" value="$4"
     plutil -replace "$key" "-$type" "$value" "$plist" 2>/dev/null ||
         plutil -insert "$key" "-$type" "$value" "$plist"
+}
+
+# Check every spelling accepted for a setting by the Rust config parser.  An
+# alias must suppress the canonical default just as a canonical key does.
+_config_has_any() {
+    local config_file="$1"
+    shift
+    local key
+    for key in "$@"; do
+        if grep -q -E "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=" "$config_file"; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 # Locate the app produced by a standard Tauri v2 build.
@@ -145,7 +165,7 @@ _focus_terminal
 header
 
 # ── Log file ─────────────────────────────────────────────────────
-_LOG_DIR="$HOME/.local/share/quoth"
+_LOG_DIR="$QUOTH_DATA_DIR"
 _LOG_FILE="$_LOG_DIR/install.log"
 mkdir -p "$_LOG_DIR"
 # Append to existing log (preserves previous run errors for debugging).
@@ -228,7 +248,7 @@ fi
 # ftfy fixes mojibake (encoding errors) in text copied from PDFs.
 # If the local-TTS venv exists, ftfy is already installed.  Otherwise
 # create a lightweight venv with just ftfy.
-_VENV_DIR="$HOME/.local/share/quoth/venv"
+_VENV_DIR="$QUOTH_DATA_DIR/venv"
 if [ ! -d "$_VENV_DIR" ]; then
     if command -v python3 >/dev/null 2>&1; then
         spin "Setting up text normalization…"
@@ -260,7 +280,7 @@ chmod +x "$INSTALL_DIR/speak.sh" "$INSTALL_DIR/install-local.sh"
 # Install quoth-audio (fast mute check via CoreAudio, replaces osascript).
 # Prefer the existing Swift helper, but accept a prebuilt/Rust helper too.
 if [ -f "$SCRIPT_DIR/quoth-audio.swift" ]; then
-    xcrun swiftc "$SCRIPT_DIR/quoth-audio.swift" -o "$INSTALL_DIR/quoth-audio" -O 2>>"$_LOG_FILE" || true
+    xcrun swiftc "$SCRIPT_DIR/quoth-audio.swift" -o "$INSTALL_DIR/quoth-audio" -O -target arm64-apple-macosx13.0 2>>"$_LOG_FILE" || true
 elif [ -f "$SCRIPT_DIR/quoth-audio" ]; then
     cp -f "$SCRIPT_DIR/quoth-audio" "$INSTALL_DIR/quoth-audio"
 elif [ -f "$SCRIPT_DIR/src-tauri/target/release/quoth-audio" ]; then
@@ -268,6 +288,16 @@ elif [ -f "$SCRIPT_DIR/src-tauri/target/release/quoth-audio" ]; then
 fi
 if [ -f "$INSTALL_DIR/quoth-audio" ]; then
     chmod +x "$INSTALL_DIR/quoth-audio"
+fi
+# AppKit pasteboard helper used by the Rust dictation panel.  Keep the plain
+# pbcopy/⌘V fallback when a development install cannot compile it.
+if [ -f "$SCRIPT_DIR/quoth-pasteboard.swift" ]; then
+    xcrun swiftc "$SCRIPT_DIR/quoth-pasteboard.swift" -o "$INSTALL_DIR/quoth-pasteboard" -O -target arm64-apple-macosx13.0 2>>"$_LOG_FILE" || true
+elif [ -f "$SCRIPT_DIR/quoth-pasteboard" ]; then
+    cp -f "$SCRIPT_DIR/quoth-pasteboard" "$INSTALL_DIR/quoth-pasteboard"
+fi
+if [ -f "$INSTALL_DIR/quoth-pasteboard" ]; then
+    chmod +x "$INSTALL_DIR/quoth-pasteboard"
 fi
 step "Scripts copied to ~/.local/bin"
 
@@ -493,7 +523,10 @@ step "Quick Action created"
 # ── Write config (before building the app — avoids first-run race) ─
 # install-local.sh may have created a partial config earlier;
 # this ensures the local + STT keys exist.
+# Keep new config files and their parent directory private to the user.
+umask 077
 mkdir -p "$HOME/.config/quoth"
+chmod 700 "$HOME/.config/quoth"
 
 _EXISTING_CONFIG="$HOME/.config/quoth/config"
 if [ -f "$_EXISTING_CONFIG" ]; then
@@ -509,17 +542,28 @@ if [ -f "$_EXISTING_CONFIG" ]; then
     _has_stt_ai_cleanup=false
     _has_stt_cleanup_model=false
     while IFS= read -r line; do
-        case "$line" in
-            TTS_BACKEND=*|TTS_BACKENDS_INSTALLED=*|VOICE_ID=*|MODEL_ID=*|STABILITY=*|SIMILARITY_BOOST=*|STYLE=*|USE_SPEAKER_BOOST=*|SPEED=*|LLM_*=*|OLLAMA_*=*)
+        # Never carry legacy plaintext API credentials into the rewritten
+        # config.  The reference aliases below remain the only persisted form.
+        if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?(TTS_API_KEY|LEGACY_CLOUD_API_KEY)[[:space:]]*= ]]; then
+            continue
+        fi
+        # Normalize only the key for matching.  The original line is retained
+        # so export/whitespace forms survive a reinstall unchanged.
+        _config_key=""
+        if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*= ]]; then
+            _config_key="${BASH_REMATCH[2]}"
+        fi
+        case "$_config_key" in
+            TTS_BACKEND|TTS_BACKENDS_INSTALLED|VOICE_ID|MODEL_ID|STABILITY|SIMILARITY_BOOST|STYLE|USE_SPEAKER_BOOST|SPEED|LLM_*|OLLAMA_*)
                 ;;
-            LOCAL_VOICE=*)       _has_local_voice=true;       printf '%s\n' "$line" ;;
-            LOCAL_SPEED=*)       _has_local_speed=true;       printf '%s\n' "$line" ;;
-            SENTENCE_PAUSE=*)    _has_sentence_pause=true;    printf '%s\n' "$line" ;;
-            STT_MODEL=*)         _has_stt_model=true;         printf '%s\n' "$line" ;;
-            STT_LANGUAGE=*)      _has_stt_language=true;      printf '%s\n' "$line" ;;
-            STT_CLEANUP=*)       _has_stt_cleanup=true;       printf '%s\n' "$line" ;;
-            STT_AI_CLEANUP=*)    _has_stt_ai_cleanup=true;    printf '%s\n' "$line" ;;
-            STT_CLEANUP_MODEL=*) _has_stt_cleanup_model=true; printf '%s\n' "$line" ;;
+            LOCAL_VOICE)       _has_local_voice=true;       printf '%s\n' "$line" ;;
+            LOCAL_SPEED)       _has_local_speed=true;       printf '%s\n' "$line" ;;
+            SENTENCE_PAUSE)    _has_sentence_pause=true;    printf '%s\n' "$line" ;;
+            STT_MODEL)         _has_stt_model=true;         printf '%s\n' "$line" ;;
+            STT_LANGUAGE)      _has_stt_language=true;      printf '%s\n' "$line" ;;
+            STT_CLEANUP)       _has_stt_cleanup=true;       printf '%s\n' "$line" ;;
+            STT_AI_CLEANUP)    _has_stt_ai_cleanup=true;    printf '%s\n' "$line" ;;
+            STT_CLEANUP_MODEL) _has_stt_cleanup_model=true; printf '%s\n' "$line" ;;
             *)                   printf '%s\n' "$line" ;;
         esac
     done < "$_EXISTING_CONFIG" > "$_TMPCONF"
@@ -532,14 +576,26 @@ if [ -f "$_EXISTING_CONFIG" ]; then
     $_has_stt_ai_cleanup    || printf 'STT_AI_CLEANUP="off"\n' >> "$_TMPCONF"
     $_has_stt_cleanup_model || printf 'STT_CLEANUP_MODEL="mlx-community/gemma-3-12b-it-qat-4bit"\n' >> "$_TMPCONF"
     # Backfill Rust provider and hotkey settings without replacing user values.
-    grep -q '^READ_HOTKEY=' "$_TMPCONF" || printf 'READ_HOTKEY="44:655360"\n' >> "$_TMPCONF"
-    grep -q '^PAUSE_HOTKEY=' "$_TMPCONF" || printf 'PAUSE_HOTKEY="49:524288"\n' >> "$_TMPCONF"
-    grep -q '^DICTATE_HOTKEY=' "$_TMPCONF" || printf 'DICTATE_HOTKEY="39:655360"\n' >> "$_TMPCONF"
-    grep -q '^TTS_PROVIDER=' "$_TMPCONF" || printf 'TTS_PROVIDER="kokoro"\n' >> "$_TMPCONF"
-    grep -q '^TTS_LANGUAGE=' "$_TMPCONF" || printf 'TTS_LANGUAGE="en"\n' >> "$_TMPCONF"
-    grep -q '^TTS_API_ENDPOINT=' "$_TMPCONF" || printf 'TTS_API_ENDPOINT="http://127.0.0.1:8080/v1/audio/speech"\n' >> "$_TMPCONF"
-    grep -q '^TTS_API_MODEL=' "$_TMPCONF" || printf 'TTS_API_MODEL="default"\n' >> "$_TMPCONF"
-    grep -q '^TTS_API_KEY_ENV=' "$_TMPCONF" || printf 'TTS_API_KEY_ENV="QUOTH_TTS_API_KEY"\n' >> "$_TMPCONF"
+    # Alias groups mirror canonical_key in src-tauri/src/config.rs; in
+    # particular, TTS_MODEL/TTS_ENDPOINT and the credential-reference aliases
+    # must not be followed by a different canonical default.
+    _config_has_any "$_TMPCONF" READ_HOTKEY SPEAK_HOTKEY SPEECH_HOTKEY || \
+        printf 'READ_HOTKEY="44:655360"\n' >> "$_TMPCONF"
+    _config_has_any "$_TMPCONF" PAUSE_HOTKEY || \
+        printf 'PAUSE_HOTKEY="49:524288"\n' >> "$_TMPCONF"
+    _config_has_any "$_TMPCONF" DICTATE_HOTKEY || \
+        printf 'DICTATE_HOTKEY="39:655360"\n' >> "$_TMPCONF"
+    _config_has_any "$_TMPCONF" TTS_PROVIDER TTS_PROVIDER_ID || \
+        printf 'TTS_PROVIDER="kokoro"\n' >> "$_TMPCONF"
+    _config_has_any "$_TMPCONF" TTS_LANGUAGE || \
+        printf 'TTS_LANGUAGE="en"\n' >> "$_TMPCONF"
+    _config_has_any "$_TMPCONF" TTS_ENDPOINT TTS_API_ENDPOINT || \
+        printf 'TTS_API_ENDPOINT="http://127.0.0.1:8080/v1/audio/speech"\n' >> "$_TMPCONF"
+    _config_has_any "$_TMPCONF" TTS_MODEL TTS_API_MODEL || \
+        printf 'TTS_API_MODEL="default"\n' >> "$_TMPCONF"
+    _config_has_any "$_TMPCONF" TTS_CREDENTIAL_REF TTS_API_KEY_REF \
+        TTS_SECURE_CREDENTIAL_REF TTS_API_KEY_ENV || \
+        printf 'TTS_API_KEY_ENV="QUOTH_TTS_API_KEY"\n' >> "$_TMPCONF"
     mv "$_TMPCONF" "$_EXISTING_CONFIG"
     step "Config updated (existing settings preserved)"
 else
@@ -563,6 +619,7 @@ TTS_API_KEY_ENV="QUOTH_TTS_API_KEY"
 CFGEOF
     step "Default config created"
 fi
+chmod 600 "$_EXISTING_CONFIG"
 
 # ── Build and install the Rust/Tauri menu bar app ─────────────────
 if [ "$settings_result" = "Install" ]; then
@@ -655,10 +712,21 @@ if [ "$settings_result" = "Install" ]; then
             cp -f "$SCRIPT_DIR/quoth-audio" "$APP_BUNDLE/Contents/Resources/quoth-audio"
         elif [ -f "$SCRIPT_DIR/quoth-audio.swift" ]; then
             xcrun swiftc "$SCRIPT_DIR/quoth-audio.swift" \
-                -o "$APP_BUNDLE/Contents/Resources/quoth-audio" -O 2>>"$_LOG_FILE" || true
+                -o "$APP_BUNDLE/Contents/Resources/quoth-audio" -O -target arm64-apple-macosx13.0 2>>"$_LOG_FILE" || true
         fi
         if [ -f "$APP_BUNDLE/Contents/Resources/quoth-audio" ]; then
             chmod +x "$APP_BUNDLE/Contents/Resources/quoth-audio"
+        fi
+        if [ -f "$INSTALL_DIR/quoth-pasteboard" ]; then
+            cp -f "$INSTALL_DIR/quoth-pasteboard" "$APP_BUNDLE/Contents/Resources/quoth-pasteboard"
+        elif [ -f "$SCRIPT_DIR/quoth-pasteboard" ]; then
+            cp -f "$SCRIPT_DIR/quoth-pasteboard" "$APP_BUNDLE/Contents/Resources/quoth-pasteboard"
+        elif [ -f "$SCRIPT_DIR/quoth-pasteboard.swift" ]; then
+            xcrun swiftc "$SCRIPT_DIR/quoth-pasteboard.swift" \
+                -o "$APP_BUNDLE/Contents/Resources/quoth-pasteboard" -O -target arm64-apple-macosx13.0 2>>"$_LOG_FILE" || true
+        fi
+        if [ -f "$APP_BUNDLE/Contents/Resources/quoth-pasteboard" ]; then
+            chmod +x "$APP_BUNDLE/Contents/Resources/quoth-pasteboard"
         fi
         step "App built and installed"
 
@@ -677,6 +745,11 @@ if [ "$settings_result" = "Install" ]; then
         if [ -f "$SCRIPT_DIR/AppIcon.icns" ]; then
             cp -f "$SCRIPT_DIR/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
         fi
+        # Ship the required third-party notices in locally built apps too.
+        cp -f "$SCRIPT_DIR/THIRD_PARTY_NOTICES.md" \
+            "$APP_BUNDLE/Contents/Resources/THIRD_PARTY_NOTICES.md"
+        mkdir -p "$APP_BUNDLE/Contents/Resources/third_party"
+        cp -R "$SCRIPT_DIR/third_party/." "$APP_BUNDLE/Contents/Resources/third_party/"
         step "App icon ready"
 
         # ── Stable code signing ──────────────────────────────────
@@ -691,6 +764,11 @@ if [ "$settings_result" = "Install" ]; then
         # instead provide QUOTH_SIGNING_KEYCHAIN_PASSWORD explicitly.
         SIGN_KC_PW="${QUOTH_SIGNING_KEYCHAIN_PASSWORD:-}"
         _SIGN_PW_FILE="$HOME/.config/quoth/signing-keychain-password"
+        # Repair an older password file before reading it, even when an
+        # environment password is in use or the old mode denied reading.
+        if [ -f "$_SIGN_PW_FILE" ]; then
+            chmod 600 "$_SIGN_PW_FILE"
+        fi
         if [ -z "$SIGN_KC_PW" ] && [ -f "$_SIGN_PW_FILE" ]; then
             SIGN_KC_PW=$(cat "$_SIGN_PW_FILE")
         fi
@@ -699,6 +777,7 @@ if [ "$settings_result" = "Install" ]; then
             [ -n "$SIGN_KC_PW" ] || SIGN_KC_PW="quoth-$$"
             umask 077
             printf '%s\n' "$SIGN_KC_PW" > "$_SIGN_PW_FILE"
+            chmod 600 "$_SIGN_PW_FILE"
         fi
         SIGN_CN="Quoth Code Signing"
         _cert_created=0
@@ -751,10 +830,16 @@ CNF
 
         ensure_signing_cert || true
         security unlock-keychain -p "$SIGN_KC_PW" "$SIGN_KEYCHAIN" 2>/dev/null || true
+        if [ -f "$APP_BUNDLE/Contents/Resources/quoth-pasteboard" ]; then
+            codesign --force --sign "$SIGN_CN" "$APP_BUNDLE/Contents/Resources/quoth-pasteboard" 2>/dev/null || true
+        fi
         if security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIGN_CN" && \
            codesign --force --sign "$SIGN_CN" --identifier com.quoth.app "$APP_BUNDLE" 2>/dev/null; then
             step "App signed (stable identity — Accessibility persists across updates)"
         else
+            if [ -f "$APP_BUNDLE/Contents/Resources/quoth-pasteboard" ]; then
+                codesign --force --sign - "$APP_BUNDLE/Contents/Resources/quoth-pasteboard" 2>/dev/null || true
+            fi
             codesign --force --sign - "$APP_BUNDLE" 2>/dev/null || true
             _cert_created=1   # ad-hoc grant won't persist → reset below
             step "App signed (ad-hoc fallback)"

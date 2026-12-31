@@ -48,6 +48,27 @@ pub trait PreprocessStage: Send + Sync {
     fn name(&self) -> &'static str;
 }
 
+/// Select the grammar language for zyphra-textnorm.  BCP-47-style regional
+/// tags use their base grammar when one is available.  An empty language uses
+/// the application's English default; other unsupported languages are passed
+/// through so the crate can apply its documented safe fallback.
+fn normalization_language(language: &str) -> String {
+    let language = language.trim();
+    if language.is_empty() {
+        return "en".into();
+    }
+    let base = language
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(language)
+        .to_ascii_lowercase();
+    if zyphra_textnorm::supported(&base) {
+        base
+    } else {
+        language.to_ascii_lowercase()
+    }
+}
+
 /// Native Rust spoken-form normalization. The crate's prepass handles common
 /// Markdown and mathematical notation before its language grammar runs.
 #[derive(Clone, Copy, Debug, Default)]
@@ -55,11 +76,12 @@ pub struct ZyphraTextNorm;
 
 impl PreprocessStage for ZyphraTextNorm {
     fn preprocess(&self, text: &str, language: &str) -> Result<PreprocessOutput, PreprocessError> {
-        if !zyphra_textnorm::supported(language) {
-            return Err(PreprocessError::UnsupportedLanguage(language.into()));
-        }
+        let language = normalization_language(language);
+        // zyphra-textnorm has a defined fallback for languages without a
+        // compiled grammar.  Do not reject those languages here: returning an
+        // error would make the pipeline skip this stage altogether.
         Ok(PreprocessOutput::fully_normalized(
-            zyphra_textnorm::normalize(text, language),
+            zyphra_textnorm::normalize(text, &language),
         ))
     }
 
@@ -93,15 +115,25 @@ impl PythonNormalizer {
             .arg(&self.script)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            // Do not inherit an ASCII or otherwise incompatible stdio
+            // encoding from the launching shell.
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1");
         if frontend_only {
             command.arg("--frontend-only");
         }
         let mut child = command.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(text.as_bytes())?;
-        }
-        Ok(child.wait_with_output()?)
+        let write_result = match child.stdin.take() {
+            Some(mut stdin) => stdin.write_all(text.as_bytes()),
+            None => Ok(()),
+        };
+        // A child can close stdin early (for example, when it rejects an
+        // argument).  Reap it before returning the write error so the caller
+        // can inspect the failure and use the full-Python fallback.
+        let output = child.wait_with_output()?;
+        write_result?;
+        Ok(output)
     }
 
     fn supports_frontend_only(&self) -> bool {
@@ -109,35 +141,48 @@ impl PythonNormalizer {
             .map(|source| source.contains("--frontend-only"))
             .unwrap_or(true)
     }
+
+    fn run_full_python(&self, text: &str) -> Result<PreprocessOutput, PreprocessError> {
+        let output = self.run_with_input(text, false)?;
+        if !output.status.success() {
+            return Err(process_error("normalize.py", &output));
+        }
+        let normalized = String::from_utf8_lossy(&output.stdout).into_owned();
+        if !text.is_empty() && normalized.is_empty() {
+            // A helper that closes stdin without producing output must not
+            // erase a non-empty utterance.  Let the native stage process the
+            // original text instead.
+            return Ok(PreprocessOutput::frontend_only(text));
+        }
+        Ok(PreprocessOutput::fully_normalized(normalized))
+    }
 }
 
 impl PreprocessStage for PythonNormalizer {
     fn preprocess(&self, text: &str, _language: &str) -> Result<PreprocessOutput, PreprocessError> {
-        let supports_frontend_only = self.supports_frontend_only();
-        let output = self.run_with_input(text, supports_frontend_only)?;
-        if !output.status.success()
-            && supports_frontend_only
-            && looks_like_unknown_argument(&output.stderr)
-        {
+        if !self.supports_frontend_only() {
+            return self.run_full_python(text);
+        }
+        let output = match self.run_with_input(text, true) {
+            Ok(output) => output,
+            // In particular, a large write can fail with BrokenPipe after an
+            // older helper rejects --frontend-only.  The child has already
+            // been reaped, so retry with the full backend.
+            Err(_) => return self.run_full_python(text),
+        };
+        if !output.status.success() && looks_like_unknown_argument(&output.stderr) {
             // Older helpers may reject the new flag. Their full backend is a
             // safe fallback, but the pipeline must not normalize it again.
-            let fallback = self.run_with_input(text, false)?;
-            if fallback.status.success() {
-                return Ok(PreprocessOutput::fully_normalized(
-                    String::from_utf8_lossy(&fallback.stdout).into_owned(),
-                ));
-            }
-            return Err(process_error("normalize.py", &fallback));
+            return self.run_full_python(text);
         }
         if !output.status.success() {
             return Err(process_error("normalize.py", &output));
         }
         let normalized = String::from_utf8_lossy(&output.stdout).into_owned();
-        if supports_frontend_only {
-            Ok(PreprocessOutput::frontend_only(normalized))
-        } else {
-            Ok(PreprocessOutput::fully_normalized(normalized))
+        if !text.is_empty() && normalized.is_empty() {
+            return self.run_full_python(text);
         }
+        Ok(PreprocessOutput::frontend_only(normalized))
     }
 
     fn name(&self) -> &'static str {
@@ -187,19 +232,29 @@ impl PreprocessPipeline {
 
     pub fn preprocess(&self, text: &str, language: &str) -> Result<String, PreprocessError> {
         let cleaned = match &self.compatibility {
-            Some(stage) => stage
-                .preprocess(text, language)
-                .unwrap_or_else(|_| PreprocessOutput::frontend_only(text)),
+            Some(stage) => {
+                let output = stage
+                    .preprocess(text, language)
+                    .unwrap_or_else(|_| PreprocessOutput::frontend_only(text));
+                if !text.is_empty() && output.text.is_empty() {
+                    PreprocessOutput::frontend_only(text)
+                } else {
+                    output
+                }
+            }
             None => PreprocessOutput::frontend_only(text),
         };
         if cleaned.generic_normalization_done {
             return Ok(cleaned.text);
         }
-        Ok(self
-            .spoken_form
-            .preprocess(&cleaned.text, language)
-            .map(|output| output.text)
-            .unwrap_or(cleaned.text))
+        match self.spoken_form.preprocess(&cleaned.text, language) {
+            Ok(output) if !cleaned.text.is_empty() && output.text.is_empty() => {
+                // Never replace a non-empty utterance with an empty result.
+                Ok(cleaned.text)
+            }
+            Ok(output) => Ok(output.text),
+            Err(_) => Ok(cleaned.text),
+        }
     }
 }
 

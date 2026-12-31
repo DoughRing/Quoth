@@ -3,11 +3,16 @@ import { invoke } from "@tauri-apps/api/core";
 // Rust backend contract (Tauri v2 invoke):
 // get_settings() -> settings object
 // get_dictation_text() -> preserved transcript for a newly opened panel
+// get_dictation_hotkey_request() -> pending native hotkey request ID
 // save_settings({ settings })
+// take_hotkeys_request() -> pending Hotkeys editor values
+// save_hotkeys({ settings }) / set_hotkeys_editing({ editing })
 // dictation_start({ model, language, cleanFillers, text })
+// dictation_hotkey_start({ text, request })
 // dictation_stop() -> optional string or { text, message }
-// dictation_cancel()
+// dictation_cancel() -> { text, message, generation }
 // dictation_clean({ text }) -> optional string or { text, message }
+// dictation_set_text({ text }) -> synchronized editable transcript
 // copy_and_close({ text }) -> optional { message }
 // paste_text({ text }) -> optional { message }
 // A stop `text` value is the complete preserved-plus-final transcript; a clean
@@ -53,8 +58,23 @@ const tauriBackend = {
   async getDictationText() {
     return await invoke("get_dictation_text");
   },
+  async getDictationHotkeyRequest() {
+    return await invoke("get_dictation_hotkey_request");
+  },
+  async startHotkey(text, request) {
+    return await invoke("dictation_hotkey_start", { text, request });
+  },
   async saveSettings(settings) {
     await invoke("save_settings", { settings });
+  },
+  async takeHotkeysRequest() {
+    return await invoke("take_hotkeys_request");
+  },
+  async saveHotkeys(hotkeys) {
+    await invoke("save_hotkeys", { settings: hotkeys });
+  },
+  async setHotkeysEditing(editing) {
+    await invoke("set_hotkeys_editing", { editing });
   },
   async start(settings, text) {
     return asResult(await invoke("dictation_start", {
@@ -68,7 +88,10 @@ const tauriBackend = {
     return asResult(await invoke("dictation_stop"));
   },
   async cancel() {
-    await invoke("dictation_cancel");
+    return asResult(await invoke("dictation_cancel"));
+  },
+  async setText(text) {
+    await invoke("dictation_set_text", { text });
   },
   async clean(text) {
     return asResult(await invoke("dictation_clean", { text }));
@@ -90,9 +113,20 @@ const previewBackend = {
   async getDictationText() {
     return "";
   },
+  async getDictationHotkeyRequest() {
+    return null;
+  },
+  async startHotkey() {},
   async saveSettings(settings) {
     previewSettings = { ...settings };
   },
+  async takeHotkeysRequest() {
+    return null;
+  },
+  async saveHotkeys(hotkeys) {
+    previewSettings = { ...previewSettings, hotkey: hotkeys.dictate };
+  },
+  async setHotkeysEditing() {},
   async start() {
     return { message: "Preview recording · connect the Rust backend for transcription." };
   },
@@ -100,6 +134,7 @@ const previewBackend = {
     return { message: "Preview stopped · connect the Rust backend for transcription." };
   },
   async cancel() {},
+  async setText() {},
   async clean(text) {
     return {
       text: text

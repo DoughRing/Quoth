@@ -92,7 +92,9 @@ import stt_clean  # noqa: E402
 
 # ── Paths ────────────────────────────────────────────────────────────
 
-DATA_DIR = os.path.expanduser("~/.local/share/quoth")
+DATA_DIR = os.path.expanduser(
+    os.environ.get("QUOTH_DATA_DIR", "~/.local/share/quoth")
+)
 SOCKET_PATH = os.path.join(DATA_DIR, "stt.sock")
 PID_FILE = os.path.join(DATA_DIR, "stt_server.pid")
 LOCK_FILE = os.path.join(DATA_DIR, "stt_server.lock")
@@ -359,7 +361,12 @@ def transcribe(audio_np, language=None):
         kwargs["verbose"] = False
     # Only pass language to models that accept it (Whisper); Parakeet v3
     # auto-detects language and its generate() has no language parameter.
-    if language and "language" in params:
+    # Some implementations expose language through **kwargs instead of an
+    # explicit parameter, so preserve compatibility with both signatures.
+    accepts_kwargs = any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+    if language and ("language" in params or accepts_kwargs):
         kwargs["language"] = language
     result = m.generate(x, **kwargs)
     if isinstance(result, types.GeneratorType):
@@ -377,6 +384,19 @@ def _normalize_language(lang):
     if len(s) > 2 and s[2] in ("-", "_"):
         s = s[:2]
     return s
+
+
+def _bool_value(value, default=False):
+    """Read JSON booleans without treating the string "false" as true."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
 
 
 def compute_stable_tentative(history):
@@ -426,10 +446,14 @@ def compute_stable_tentative(history):
 class Session:
     """Audio buffer + partial history for one dictation session."""
 
-    def __init__(self, repo, clean_fillers=True, language=None):
+    def __init__(
+        self, repo, clean_fillers=True, language=None, ai_cleanup=False, cleanup_model=None
+    ):
         self.repo = repo
         self.clean_fillers = bool(clean_fillers)
         self.language = language
+        self.ai_cleanup = bool(ai_cleanup)
+        self.cleanup_model = cleanup_model
         self.lock = threading.Lock()
         self.chunks = []          # float32 mono arrays at self.in_sr
         self.in_sr = None         # client's sample rate (first audio message)
@@ -567,7 +591,22 @@ def finalize_session(session):
             except Exception as e:  # noqa: BLE001 -- reported to the client
                 log(f"error: final decode failed: {e}\n{traceback.format_exc()}")
                 return "", "", f"final decode failed: {e}"
-    text = stt_clean.remove_fillers(raw) if session.clean_fillers else raw
+    cleaned = stt_clean.remove_fillers(raw) if session.clean_fillers else raw
+    # A filler-only utterance must not become an empty final transcript before
+    # the optional AI pass gets a chance to preserve or rewrite it.
+    text = cleaned if cleaned.strip() or not raw.strip() else raw
+    if session.ai_cleanup and text.strip():
+        # AI cleanup is a final-pass operation, just like the Swift app's
+        # post-final llm_clean request.  Keep it outside decode_lock so partial
+        # transcription of another session can continue while the LLM runs.
+        with llm_lock:
+            try:
+                text = stt_clean.clean_dictation(
+                    text, model_id=session.cleanup_model
+                )
+            except Exception as e:  # noqa: BLE001 -- preserve the transcript
+                log(f"error: automatic dictation cleanup failed: {e}")
+                text = stt_clean.remove_fillers(text) or text
     return raw, text, None
 
 
@@ -724,7 +763,9 @@ def handle_client(conn):
                     # Pull already-queued messages first so audio intake keeps up.
                     for raw_line in reader.drain():
                         d = _parse_message(raw_line)
-                        if "_error" not in d:
+                        if "_error" in d:
+                            send_json(conn, {"type": "error", "message": d["_error"]})
+                        else:
                             pending.append(d)
                     # Consume consecutive queued audio chunks into the buffer.
                     while pending and pending[0].get("cmd") == "audio":
@@ -744,9 +785,11 @@ def handle_client(conn):
                     _session_ended()
                     session = None
                 repo = resolve_model(msg.get("model"))
-                clean_fillers = msg.get("clean_fillers", True)
-                if clean_fillers is None:
-                    clean_fillers = True
+                clean_fillers = _bool_value(msg.get("clean_fillers"), default=True)
+                ai_cleanup = _bool_value(msg.get("ai_cleanup"), default=False)
+                cleanup_model = msg.get("cleanup_model")
+                if not isinstance(cleanup_model, str) or not cleanup_model.strip():
+                    cleanup_model = None
                 language = _normalize_language(msg.get("language"))
                 t0 = time.time()
                 try:
@@ -758,11 +801,18 @@ def handle_client(conn):
                     log(f"error: model load failed for {repo}: {e}\n{traceback.format_exc()}")
                     send_json(conn, {"type": "error", "message": f"model load failed for {repo}: {e}"})
                     continue
-                session = Session(loaded_repo, clean_fillers=bool(clean_fillers), language=language)
+                session = Session(
+                    loaded_repo,
+                    clean_fillers=clean_fillers,
+                    language=language,
+                    ai_cleanup=ai_cleanup,
+                    cleanup_model=cleanup_model,
+                )
                 _session_started()
                 log(
                     f"session start: model={loaded_repo} language={language or 'auto'} "
-                    f"clean_fillers={bool(clean_fillers)} (ready in {time.time() - t0:.2f}s)"
+                    f"clean_fillers={clean_fillers} ai_cleanup={ai_cleanup} "
+                    f"(ready in {time.time() - t0:.2f}s)"
                 )
                 send_json(conn, {
                     "type": "ready",
@@ -812,16 +862,24 @@ def handle_client(conn):
                 vocab = msg.get("vocab")
                 if not isinstance(vocab, list):
                     vocab = None
+                model_id = msg.get("model")
+                if not isinstance(model_id, str) or not model_id.strip():
+                    model_id = None
                 t0 = time.time()
                 # Dedicated llm_lock (not decode_lock): a multi-second LLM
                 # cleanup never blocks partial decodes of another session.
                 with llm_lock:
                     try:
-                        cleaned = stt_clean.clean_dictation(text, vocab=vocab)
+                        cleaned = stt_clean.clean_dictation(
+                            text, vocab=vocab, model_id=model_id
+                        )
                         err = stt_clean.last_error
                     except Exception as e:  # noqa: BLE001 -- always reply with text
                         log(f"error: llm_clean raised: {e}\n{traceback.format_exc()}")
-                        cleaned = stt_clean.remove_fillers(text)
+                        # clean_dictation() has its own fallback, but an
+                        # exception raised before it can return still needs
+                        # the same protection against losing filler-only text.
+                        cleaned = stt_clean.remove_fillers(text) or text
                         err = f"{type(e).__name__}: {e}"
                 reply = {"type": "cleaned", "text": cleaned}
                 if err:

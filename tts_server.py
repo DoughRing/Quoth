@@ -23,8 +23,12 @@ import traceback
 
 # ── Paths ────────────────────────────────────────────────────────────
 
-DATA_DIR = os.path.expanduser("~/.local/share/quoth")
-SOCKET_PATH = os.path.join(DATA_DIR, "tts.sock")
+DATA_DIR = os.path.expanduser(
+    os.environ.get("QUOTH_DATA_DIR", "~/.local/share/quoth")
+)
+SOCKET_PATH = os.path.expanduser(
+    os.environ.get("TTS_SOCK", os.path.join(DATA_DIR, "tts.sock"))
+)
 PID_FILE = os.path.join(DATA_DIR, "tts_server.pid")
 LOCK_FILE = os.path.join(DATA_DIR, "tts_server.lock")
 LOG_FILE = os.path.join(DATA_DIR, "tts.log")
@@ -35,7 +39,9 @@ IDLE_TIMEOUT = int(os.environ.get("QUOTH_IDLE_TIMEOUT", "300"))
 # Why the daemon refused to start, so speak.sh can show the real reason
 # instead of a generic "local TTS failed" dialog.  Cleared on every
 # successful startup.
-FATAL_FILE = os.path.join(DATA_DIR, "tts_fatal")
+FATAL_FILE = os.path.expanduser(
+    os.environ.get("TTS_FATAL_FILE", os.path.join(DATA_DIR, "tts_fatal"))
+)
 
 MODEL_ID = "mlx-community/Kokoro-82M-bf16"
 
@@ -73,6 +79,13 @@ server_socket = None
 shutdown_event = threading.Event()
 managed_mode = False
 generation_lock = threading.Lock()
+
+# Client handlers stay counted until their response and MLX cache cleanup are
+# complete.  The accept lock also serializes client registration with the idle
+# watchdog, so a client cannot slip between the watchdog's check and shutdown.
+active_clients = 0
+active_clients_lock = threading.Lock()
+client_accept_lock = threading.Lock()
 
 # ── Model ────────────────────────────────────────────────────────────
 
@@ -428,12 +441,35 @@ def _client_gone(conn):
         return True
 
 
-def handle_client(conn):
+def _client_started():
+    """Register a client before its handler can do any work."""
+    global active_clients
+    # The accept lock makes registration atomic with the idle watchdog's
+    # shutdown decision, including for callers that invoke handle_client
+    # directly rather than through the accept loop.
+    with client_accept_lock:
+        with active_clients_lock:
+            active_clients += 1
+
+
+def _client_finished():
+    """Mark a client handler (including cache cleanup) as complete."""
+    global active_clients
+    with active_clients_lock:
+        active_clients = max(0, active_clients - 1)
+
+
+def handle_client(conn, _registered=False):
     """Read one JSON request, generate audio, send JSON response."""
     global last_request_time
-    last_request_time = time.time()
+    # The accept loop registers before starting the thread.  Direct callers
+    # register here so they are covered by the same idle-shutdown accounting.
+    if not _registered:
+        _client_started()
 
     try:
+        last_request_time = time.time()
+        audio_file = None
         data = b""
         conn.settimeout(10)
         while True:
@@ -462,7 +498,17 @@ def handle_client(conn):
             )
 
         response = json.dumps({"status": "ok", "audio_file": audio_file})
-        conn.sendall((response + "\n").encode("utf-8"))
+        try:
+            conn.sendall((response + "\n").encode("utf-8"))
+        except Exception:
+            # A successful response owns its temp dir: the Rust caller reads
+            # the WAV after sendall returns.  If sending fails, however, no
+            # caller will receive the path and the daemon must remove it.
+            if audio_file:
+                import shutil
+
+                shutil.rmtree(os.path.dirname(audio_file), ignore_errors=True)
+            raise
         log(f"response: {audio_file}")
 
     except CancelledError:
@@ -476,17 +522,24 @@ def handle_client(conn):
             pass
     finally:
         try:
-            conn.close()
-        except OSError:
-            pass
-        # Release MLX metal buffers after response is sent (not between
-        # sentences) so back-to-back requests don't pay gc overhead.
-        import gc
+            try:
+                conn.close()
+            except OSError:
+                pass
+            # Release MLX metal buffers after response is sent (not between
+            # sentences) so back-to-back requests don't pay gc overhead.  Use
+            # the generation lock so cache cleanup cannot overlap generation.
+            with generation_lock:
+                import gc
 
-        import mlx.core as mx
+                import mlx.core as mx
 
-        gc.collect()
-        mx.metal.clear_cache()
+                gc.collect()
+                mx.metal.clear_cache()
+        finally:
+            # Keep the client counted through cache cleanup; otherwise the
+            # idle watchdog can exit while this handler is still active.
+            _client_finished()
 
 
 # ── Idle watchdog ────────────────────────────────────────────────────
@@ -495,12 +548,24 @@ def handle_client(conn):
 def idle_watchdog():
     """Background thread: shuts down after IDLE_TIMEOUT of inactivity."""
     while not shutdown_event.is_set():
-        remaining = IDLE_TIMEOUT - (time.time() - last_request_time)
-        if remaining <= 0:
-            log(f"idle for {IDLE_TIMEOUT}s, shutting down")
-            do_shutdown()
-            return
-        shutdown_event.wait(min(remaining + 0.5, 10))
+        # Hold the accept lock through the shutdown decision. The accept loop
+        # uses the same lock while registering a client, closing the
+        # check-then-shutdown race with a newly arriving client.
+        with client_accept_lock:
+            with active_clients_lock:
+                active = active_clients
+                remaining = IDLE_TIMEOUT - (time.time() - last_request_time)
+                if active == 0 and remaining <= 0:
+                    log(f"idle for {IDLE_TIMEOUT}s, shutting down")
+                    do_shutdown()
+                    return
+                if active == 0:
+                    wait = min(remaining + 0.5, 10)
+                else:
+                    # Recheck after active handlers (including cache cleanup)
+                    # finish instead of shutting down underneath them.
+                    wait = 1
+        shutdown_event.wait(wait)
 
 
 # ── Parent watchdog (managed mode) ───────────────────────────────────
@@ -614,12 +679,36 @@ def oneshot(argv):
 # ── Main ─────────────────────────────────────────────────────────────
 
 
+def _accept_client():
+    """Accept and register one client while holding the shutdown lock.
+
+    The idle watchdog uses the same lock for its final active-client check.
+    Keeping the lock across ``accept()`` closes the gap where a connection could
+    be accepted just before the watchdog called ``os._exit``.
+    """
+    global active_clients
+    with client_accept_lock:
+        if shutdown_event.is_set():
+            return None
+        conn, _ = server_socket.accept()
+        if shutdown_event.is_set():
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return None
+        with active_clients_lock:
+            active_clients += 1
+        return conn
+
+
 def main():
-    global server_socket, managed_mode
+    global server_socket, managed_mode, active_clients
 
     managed_mode = "--managed" in sys.argv[1:]
 
     os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(SOCKET_PATH)), exist_ok=True)
 
     # Acquire exclusive lock — guarantees at most one daemon runs.
     # The lock is held for the lifetime of the process and released
@@ -693,16 +782,32 @@ def main():
     # cancel a long-running generation (the hotkey toggle kills the old
     # speak.sh, whose connection drops, and the new request proceeds).
     while not shutdown_event.is_set():
+        # _accept_client holds client_accept_lock across accept() and
+        # registration, making the idle watchdog's shutdown decision atomic
+        # with respect to a newly accepted connection.
         try:
-            conn, _ = server_socket.accept()
-            t = threading.Thread(target=handle_client, args=(conn,), daemon=True)
-            t.start()
+            conn = _accept_client()
         except socket.timeout:
             continue
         except OSError:
             if not shutdown_event.is_set():
                 log("socket error in accept loop")
             break
+        if conn is None:
+            break
+
+        # Start outside the accept lock: a fast handler may finish immediately
+        # and must not be able to block the next accept through the lock.
+        try:
+            t = threading.Thread(target=handle_client, args=(conn, True), daemon=True)
+            t.start()
+        except Exception:
+            _client_finished()
+            try:
+                conn.close()
+            except OSError:
+                pass
+            raise
 
     do_shutdown()
 

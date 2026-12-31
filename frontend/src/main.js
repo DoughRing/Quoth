@@ -33,11 +33,32 @@ const ui = {
   language: byId("setting-language"),
   cleanFillers: byId("setting-clean-fillers"),
   hotkey: byId("setting-hotkey"),
+  hotkeysDialog: byId("hotkeys-dialog"),
+  hotkeysForm: byId("hotkeys-form"),
+  hotkeysClose: byId("hotkeys-close-button"),
+  hotkeysCancel: byId("hotkeys-cancel-button"),
+  hotkeysSave: byId("hotkeys-save-button"),
+  hotkeysStatus: byId("hotkeys-status"),
+  hotkeySpeak: byId("hotkey-speak"),
+  hotkeyPause: byId("hotkey-pause"),
+  hotkeyDictate: byId("hotkey-dictate"),
 };
+
+const DEFAULT_HOTKEYS = Object.freeze({
+  speak: "control+option+shift+/",
+  pause: "option+space",
+  dictate: DEFAULT_SETTINGS.hotkey,
+});
 
 let settings = { ...DEFAULT_SETTINGS };
 let recording = false;
 let busy = false;
+let activeGeneration = null;
+let finishedGeneration = null;
+let transcriptSync = Promise.resolve();
+let transcriptEditVersion = 0;
+let initializationComplete = false;
+const pendingHotkeyRequests = [];
 let timerId;
 let recordingStartedAt = 0;
 
@@ -46,6 +67,23 @@ function errorMessage(error) {
   if (typeof error === "string") return error;
   if (error && typeof error === "object" && "message" in error) return String(error.message);
   return "Unexpected backend error.";
+}
+
+function generationOf(value) {
+  return value && typeof value === "object" && Number.isInteger(value.generation)
+    ? value.generation
+    : null;
+}
+
+function isCurrentOrNewerGeneration(generation) {
+  return generation !== null && (activeGeneration === null || generation >= activeGeneration);
+}
+
+function acceptTerminalGeneration(generation) {
+  if (!isCurrentOrNewerGeneration(generation) || generation === finishedGeneration) return false;
+  activeGeneration = generation;
+  finishedGeneration = generation;
+  return true;
 }
 
 function setStatus(message, tone = "neutral") {
@@ -68,6 +106,19 @@ function updateTranscriptMeta() {
 function setTranscript(value) {
   ui.transcript.value = value;
   updateTranscriptMeta();
+  // Backend initialization and event delivery can populate the editor without
+  // a DOM input event.  Refresh the action buttons in that path as well.
+  updateControls();
+}
+
+// Input events can produce several invokes in quick succession. Keep them in
+// order so the Rust buffer always represents the last visible editor value.
+function queueTranscriptSync() {
+  if (!isTauri) return Promise.resolve();
+  const text = ui.transcript.value;
+  const operation = transcriptSync.then(() => backend.setText(text));
+  transcriptSync = operation.catch(() => {});
+  return operation;
 }
 
 function appendTranscript(addition) {
@@ -124,11 +175,20 @@ async function startRecording() {
   updateControls();
 
   try {
+    // Flush edits before the hotkey path can read the Rust buffer.
+    await transcriptSync;
     const result = await backend.start(settings, ui.transcript.value);
-    recording = true;
-    startTimer();
-    if (typeof result.text === "string" && result.text) appendTranscript(result.text);
-    setStatus(result.message || "Listening…", "active");
+    const generation = generationOf(result);
+    if (!isCurrentOrNewerGeneration(generation) && generation !== null) return;
+
+    if (generation !== null) activeGeneration = generation;
+    const alreadyFinished = generation !== null && generation === finishedGeneration;
+    if (!alreadyFinished) {
+      if (!recording) startTimer();
+      recording = true;
+      if (typeof result.text === "string" && result.text) appendTranscript(result.text);
+      setStatus(result.message || "Listening…", "active");
+    }
   } catch (error) {
     setStatus(`Could not start recording: ${errorMessage(error)}`, "error");
   } finally {
@@ -139,6 +199,7 @@ async function startRecording() {
 
 async function stopRecording() {
   if (busy || !recording) return;
+  const generationAtStart = activeGeneration;
   busy = true;
   stopTimer();
   setStatus("Finishing transcript…", "active");
@@ -146,35 +207,70 @@ async function stopRecording() {
 
   try {
     const result = await backend.stop();
-    // The Rust stop command returns the complete preserved-plus-final
-    // transcript, replacing the provisional partial rather than appending it.
-    if (typeof result.text === "string" && result.text) setTranscript(result.text);
-    const tone = typeof result.text === "string" && result.text && !/No speech detected/.test(result.message || "") ? "success" : "neutral";
-    setStatus(result.message || (tone === "success" ? "Transcript ready." : "Recording stopped."), tone);
+    const generation = generationOf(result);
+    const current = generation === null || generationAtStart === null ||
+      (generation === generationAtStart && activeGeneration === generationAtStart);
+    if (current) {
+      if (generation !== null) {
+        activeGeneration = generation;
+        finishedGeneration = generation;
+      }
+      // The Rust stop command returns the complete preserved-plus-final
+      // transcript, replacing the provisional partial rather than appending it.
+      if (typeof result.text === "string") setTranscript(result.text);
+      recording = false;
+      stopTimer();
+      const tone = typeof result.text === "string" && result.text && !/No speech detected/.test(result.message || "") ? "success" : "neutral";
+      setStatus(result.message || (tone === "success" ? "Transcript ready." : "Recording stopped."), tone);
+    }
   } catch (error) {
-    setStatus(`Could not stop recording: ${errorMessage(error)}`, "error");
+    if (generationAtStart === null || activeGeneration === generationAtStart) {
+      recording = false;
+      stopTimer();
+      setStatus(`Could not stop recording: ${errorMessage(error)}`, "error");
+    }
   } finally {
-    recording = false;
+    // A newer hotkey generation must not be stopped by an older invoke.
+    if (generationAtStart === null || activeGeneration === generationAtStart) {
+      recording = false;
+      stopTimer();
+    }
     busy = false;
-    stopTimer();
     updateControls();
   }
 }
 
 async function cancelRecording() {
   if (busy || !recording) return;
+  const generationAtStart = activeGeneration;
   busy = true;
   setStatus("Cancelling recording…", "active");
   updateControls();
 
   try {
-    await backend.cancel();
-    recording = false;
-    stopTimer();
-    setStatus("Recording cancelled.");
+    const result = await backend.cancel();
+    const generation = generationOf(result);
+    const current = generation === null || generationAtStart === null ||
+      (generation === generationAtStart && activeGeneration === generationAtStart);
+    if (current) {
+      if (generation !== null) {
+        activeGeneration = generation;
+        finishedGeneration = generation;
+      }
+      if (result && typeof result.text === "string") setTranscript(result.text);
+      recording = false;
+      stopTimer();
+      setStatus(result && result.message ? result.message : "Recording cancelled.");
+    }
   } catch (error) {
-    setStatus(`Could not cancel recording: ${errorMessage(error)}`, "error");
+    if (generationAtStart === null || activeGeneration === generationAtStart) {
+      setStatus(`Could not cancel recording: ${errorMessage(error)}`, "error");
+    }
   } finally {
+    if (generationAtStart === null || activeGeneration === generationAtStart) {
+      recording = false;
+      stopTimer();
+    }
     busy = false;
     updateControls();
   }
@@ -187,7 +283,12 @@ async function cleanUp() {
   updateControls();
 
   try {
+    await transcriptSync;
     const result = await backend.clean(ui.transcript.value);
+    const generation = generationOf(result);
+    // A hotkey can start a newer recording while this invoke is in flight.
+    // Never let the older cleanup result replace that recording's transcript.
+    if (recording || (generation !== null && activeGeneration !== null && generation !== activeGeneration)) return;
     if (typeof result.text === "string") setTranscript(result.text);
     setStatus(result.message || "Transcript cleaned.", "success");
   } catch (error) {
@@ -205,6 +306,7 @@ async function copyAndClose() {
   updateControls();
 
   try {
+    await transcriptSync;
     const result = await backend.copyAndClose(ui.transcript.value);
     setStatus(result.message || "Copied and closed.", "success");
     // The Rust copy_and_close command owns closing the Tauri panel.
@@ -224,6 +326,7 @@ async function pasteText() {
   updateControls();
 
   try {
+    await transcriptSync;
     const result = await backend.paste(ui.transcript.value);
     setStatus(result.message || "Pasted into the previous app.", "success");
   } catch (error) {
@@ -234,11 +337,22 @@ async function pasteText() {
   }
 }
 
-function clearTranscript() {
+async function clearTranscript() {
   if (busy || recording) return;
+  busy = true;
   setTranscript("");
-  setStatus("Transcript cleared.");
+  setStatus("Clearing transcript…", "active");
   updateControls();
+
+  try {
+    await queueTranscriptSync();
+    setStatus("Transcript cleared.");
+  } catch (error) {
+    setStatus(`Could not clear transcript: ${errorMessage(error)}`, "error");
+  } finally {
+    busy = false;
+    updateControls();
+  }
 }
 
 function setSelectValue(select, value) {
@@ -281,6 +395,61 @@ function closeSettings() {
   if (ui.settingsDialog.open) ui.settingsDialog.close();
 }
 
+function setHotkeysStatus(message, tone = "neutral") {
+  ui.hotkeysStatus.textContent = message;
+  ui.hotkeysStatus.dataset.tone = tone;
+}
+
+function openHotkeysEditor(value) {
+  if (ui.hotkeysDialog.open) return;
+  const source = value && typeof value === "object" ? value : {};
+  ui.hotkeySpeak.value = typeof source.speak === "string" ? source.speak : DEFAULT_HOTKEYS.speak;
+  ui.hotkeyPause.value = typeof source.pause === "string" ? source.pause : DEFAULT_HOTKEYS.pause;
+  ui.hotkeyDictate.value = typeof source.dictate === "string" ? source.dictate : DEFAULT_HOTKEYS.dictate;
+  setHotkeysStatus("");
+  if (ui.settingsDialog.open) ui.settingsDialog.close();
+  void backend.setHotkeysEditing(true).catch(() => {});
+  ui.hotkeysDialog.showModal();
+}
+
+function closeHotkeysEditor() {
+  if (ui.hotkeysDialog.open) ui.hotkeysDialog.close();
+  // Do not replay a cancelled request when this webview is recreated.
+  void backend.takeHotkeysRequest().catch(() => {});
+  void backend.setHotkeysEditing(false).catch(() => {});
+}
+
+function readHotkeys() {
+  return {
+    speak: ui.hotkeySpeak.value.trim(),
+    pause: ui.hotkeyPause.value.trim(),
+    dictate: ui.hotkeyDictate.value.trim(),
+  };
+}
+
+async function saveHotkeys(event) {
+  event.preventDefault();
+  const nextHotkeys = readHotkeys();
+  if (Object.values(nextHotkeys).some((value) => !value)) {
+    setHotkeysStatus("Enter all three hotkeys before saving.", "error");
+    return;
+  }
+  ui.hotkeysSave.disabled = true;
+  setHotkeysStatus("Saving hotkeys…");
+  try {
+    await backend.saveHotkeys(nextHotkeys);
+    // Keep the dictation settings form in sync when it is opened later.
+    settings = { ...settings, hotkey: nextHotkeys.dictate };
+    updatePlaceholder();
+    closeHotkeysEditor();
+    setStatus("Hotkeys saved.", "success");
+  } catch (error) {
+    setHotkeysStatus(`Could not save hotkeys: ${errorMessage(error)}`, "error");
+  } finally {
+    ui.hotkeysSave.disabled = false;
+  }
+}
+
 async function saveSettings(event) {
   event.preventDefault();
   const nextSettings = readSettings();
@@ -313,7 +482,7 @@ function bindEvents() {
   ui.clean.addEventListener("click", () => void cleanUp());
   ui.paste.addEventListener("click", () => void pasteText());
   ui.copy.addEventListener("click", () => void copyAndClose());
-  ui.clear.addEventListener("click", clearTranscript);
+  ui.clear.addEventListener("click", () => void clearTranscript());
   ui.cancel.addEventListener("click", () => void cancelRecording());
   ui.settings.addEventListener("click", openSettings);
   ui.settingsClose.addEventListener("click", closeSettings);
@@ -322,10 +491,25 @@ function bindEvents() {
   ui.settingsDialog.addEventListener("click", (event) => {
     if (event.target === ui.settingsDialog) closeSettings();
   });
+  ui.hotkeysClose.addEventListener("click", closeHotkeysEditor);
+  ui.hotkeysCancel.addEventListener("click", closeHotkeysEditor);
+  ui.hotkeysForm.addEventListener("submit", (event) => void saveHotkeys(event));
+  ui.hotkeysDialog.addEventListener("click", (event) => {
+    if (event.target === ui.hotkeysDialog) closeHotkeysEditor();
+  });
+  ui.hotkeysDialog.addEventListener("close", () => {
+    void backend.setHotkeysEditing(false).catch(() => {});
+  });
 
   ui.transcript.addEventListener("input", () => {
+    transcriptEditVersion += 1;
     updateTranscriptMeta();
     updateControls();
+    void queueTranscriptSync().catch((error) => {
+      if (!recording && !busy) {
+        setStatus(`Could not synchronize transcript: ${errorMessage(error)}`, "error");
+      }
+    });
   });
   ui.transcript.addEventListener("keydown", (event) => {
     if (event.key !== "Enter") return;
@@ -347,21 +531,51 @@ function bindEvents() {
   });
 }
 
+function startHotkeyFromFrontend(request) {
+  if (!Number.isInteger(request)) return;
+  if (!initializationComplete) {
+    if (!pendingHotkeyRequests.includes(request)) pendingHotkeyRequests.push(request);
+    return;
+  }
+  void (async () => {
+    try {
+      // The native event tap cannot wait for JavaScript.  This explicit start
+      // command provides the missing flush and preserves the latest edit.
+      await transcriptSync;
+      await backend.startHotkey(ui.transcript.value, request);
+    } catch (error) {
+      setStatus(`Could not start hotkey dictation: ${errorMessage(error)}`, "error");
+    }
+  })();
+}
+
 async function bindTauriEvents() {
   if (!isTauri) return;
   try {
+    await listen("hotkeys_requested", (event) => {
+      openHotkeysEditor(event.payload);
+      // The event was delivered; remove the initialization fallback copy.
+      void backend.takeHotkeysRequest().catch(() => {});
+    });
+    await listen("dictation_hotkey_requested", (event) => {
+      const request = event.payload && event.payload.request;
+      startHotkeyFromFrontend(request);
+    });
     await listen("dictation_partial", (event) => {
       const data = event.payload;
-      if (!recording || !data || typeof data.text !== "string") return;
+      const generation = generationOf(data);
+      if (!recording || generation === null || generation !== activeGeneration) return;
+      if (typeof data.text !== "string") return;
       setTranscript(data.text);
     });
     await listen("dictation_final", (event) => {
       const data = event.payload;
+      const generation = generationOf(data);
+      if (!acceptTerminalGeneration(generation)) return;
       const transcript = data && typeof data.transcript === "string"
         ? data.transcript
         : data && typeof data.text === "string" ? data.text : null;
-      if (transcript === null) return;
-      setTranscript(transcript);
+      if (transcript !== null) setTranscript(transcript);
       recording = false;
       stopTimer();
       setStatus(data.message || "Transcription complete.", /No speech detected/.test(data.message || "") ? "neutral" : "success");
@@ -369,12 +583,41 @@ async function bindTauriEvents() {
     });
     await listen("dictation_status", (event) => {
       const data = event.payload;
+      const generation = generationOf(data);
+      if (!isCurrentOrNewerGeneration(generation)) return;
+      const active = data && data.active === true;
+      if (active) {
+        // A late active status for an already-finished generation is stale.
+        if (generation === finishedGeneration && generation === activeGeneration) return;
+        activeGeneration = generation;
+      } else if (!acceptTerminalGeneration(generation)) {
+        return;
+      }
+
+      if (data && typeof data.transcript === "string") setTranscript(data.transcript);
+      if (active) {
+        if (!recording) startTimer();
+        recording = true;
+      } else {
+        recording = false;
+        stopTimer();
+      }
       const message = data && typeof data.message === "string" ? data.message : "";
-      if (message) setStatus(message, data && data.active === false ? "neutral" : "active");
+      if (message) setStatus(message, active ? "active" : "neutral");
+      updateControls();
     });
     await listen("dictation_error", (event) => {
       const data = event.payload;
       const message = typeof data === "string" ? data : data && data.message ? data.message : "Dictation failed.";
+      const generation = generationOf(data);
+      // Window and settings errors are not tied to a recording generation.
+      // They must not stop a newer recording or erase its provisional text.
+      if (generation === null) {
+        setStatus(message, "error");
+        return;
+      }
+      if (!acceptTerminalGeneration(generation)) return;
+      if (data && typeof data.transcript === "string") setTranscript(data.transcript);
       recording = false;
       stopTimer();
       setStatus(message, "error");
@@ -385,28 +628,53 @@ async function bindTauriEvents() {
   }
 }
 
-function initialize() {
+async function initialize() {
   bindEvents();
-  if (isTauri) void bindTauriEvents();
+  if (isTauri) await bindTauriEvents();
+  if (isTauri) {
+    try {
+      const pendingHotkeys = await backend.takeHotkeysRequest();
+      if (pendingHotkeys) openHotkeysEditor(pendingHotkeys);
+    } catch (error) {
+      setStatus(`Could not load hotkeys: ${errorMessage(error)}`, "error");
+    }
+  }
   updatePlaceholder();
   updateTranscriptMeta();
   updateControls();
   setStatus(isTauri ? "Ready to dictate." : "Browser preview · connect the Rust backend for dictation.");
 
   void (async () => {
+    const editVersionAtStart = transcriptEditVersion;
     try {
       settings = await backend.getSettings();
       populateSettings();
       updatePlaceholder();
       if (isTauri) {
         const initialText = await backend.getDictationText();
-        if (typeof initialText === "string") setTranscript(initialText);
-        setStatus("Ready to dictate.");
+        // Do not overwrite a hotkey recording that arrived while settings were
+        // loading; its generation-scoped events own the visible state.
+        if (!recording && activeGeneration === null && transcriptEditVersion === editVersionAtStart && typeof initialText === "string") {
+          setTranscript(initialText);
+        }
+        if (!recording) setStatus("Ready to dictate.");
+        try {
+          const pendingDictationRequest = await backend.getDictationHotkeyRequest();
+          // initializationComplete is still false, so this is queued behind
+          // the preserved transcript and any edits made during loading.
+          startHotkeyFromFrontend(pendingDictationRequest);
+        } catch (error) {
+          setStatus(`Could not load dictation hotkey: ${errorMessage(error)}`, "error");
+        }
       }
     } catch (error) {
       setStatus(`Could not load settings: ${errorMessage(error)}`, "error");
+    } finally {
+      initializationComplete = true;
+      const queuedRequests = pendingHotkeyRequests.splice(0);
+      queuedRequests.forEach(startHotkeyFromFrontend);
     }
   })();
 }
 
-initialize();
+void initialize();

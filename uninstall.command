@@ -4,6 +4,10 @@
 
 set -e
 
+QUOTH_DATA_DIR="${QUOTH_DATA_DIR:-$QUOTH_DATA_DIR}"
+QUOTH_BIN_DIR="${QUOTH_BIN_DIR:-$HOME/.local/bin}"
+export QUOTH_DATA_DIR QUOTH_BIN_DIR
+
 # Guard Terminal.app-specific AppleScript (user may use iTerm2, Warp, etc.)
 _IS_TERMINAL_APP=false
 [ "$TERM_PROGRAM" = "Apple_Terminal" ] && _IS_TERMINAL_APP=true
@@ -22,7 +26,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-result=$(osascript -e 'button returned of (display dialog "This will completely remove Quoth:\n\n  • Stop and remove the menu bar app\n  • Remove Accessibility permission\n  • Remove the helper scripts\n  • Remove the Services workflow\n  • Remove settings and config\n  • Remove the local TTS environment\n  • Remove the login item (if set)" with title "Quoth" buttons {"Cancel", "Uninstall"} default button "Cancel" with icon caution)' 2>/dev/null || true)
+result=$(osascript -e 'button returned of (display dialog "This will completely remove Quoth:\n\n  • Stop and remove the menu bar app\n  • Remove Accessibility and Microphone permissions\n  • Remove the helper scripts\n  • Remove the Services workflow\n  • Remove settings and config\n  • Remove the local TTS environment\n  • Remove the login item (if set)" with title "Quoth" buttons {"Cancel", "Uninstall"} default button "Cancel" with icon caution)' 2>/dev/null || true)
 [ "$result" = "Uninstall" ] || exit 0
 
 printf '\033[2J\033[H'
@@ -42,23 +46,33 @@ step "Menu bar app stopped"
 # ── Remove Accessibility permission ───────────────────────────────
 tccutil reset Accessibility com.quoth.app 2>/dev/null || true
 tccutil reset Accessibility com.quoth.settings 2>/dev/null || true  # legacy bundle ID
-step "Accessibility permission removed"
+tccutil reset Microphone com.quoth.app 2>/dev/null || true
+tccutil reset Microphone com.quoth.settings 2>/dev/null || true  # legacy bundle ID
+step "Accessibility and Microphone permissions removed"
 
 # ── Remove the app bundle ─────────────────────────────────────────
 rm -rf "$HOME/Applications/Quoth.app"
 rm -rf "$HOME/Applications/Quoth Settings.app"  # legacy name
-step "App bundle removed"
+# /Applications commonly requires administrator privileges.  A failed removal
+# must not abort the rest of the uninstaller under set -e; leave a clear warning
+# so the user can remove the remaining bundle manually.
+rm -rf "/Applications/Quoth.app" 2>/dev/null || \
+    printf '  Warning: could not remove /Applications/Quoth.app; remove it manually if necessary.\n' >&2
+rm -rf "/Applications/Quoth Settings.app" 2>/dev/null || \
+    printf '  Warning: could not remove /Applications/Quoth Settings.app; remove it manually if necessary.\n' >&2
+step "App bundles removed"
 
 # ── Remove scripts ────────────────────────────────────────────────
-rm -f "$HOME/.local/bin/speak.sh"
-rm -f "$HOME/.local/bin/tts_server.py"
-rm -f "$HOME/.local/bin/stt_server.py"
-rm -f "$HOME/.local/bin/stt_clean.py"
-rm -f "$HOME/.local/bin/normalize.py"
-rm -f "$HOME/.local/bin/install-local.sh"
-rm -f "$HOME/.local/bin/uninstall.command"
-rm -f "$HOME/.local/bin/quoth-audio"
-rm -f "$HOME/.local/bin/.bundle-version"
+rm -f "$QUOTH_BIN_DIR/speak.sh"
+rm -f "$QUOTH_BIN_DIR/tts_server.py"
+rm -f "$QUOTH_BIN_DIR/stt_server.py"
+rm -f "$QUOTH_BIN_DIR/stt_clean.py"
+rm -f "$QUOTH_BIN_DIR/normalize.py"
+rm -f "$QUOTH_BIN_DIR/install-local.sh"
+rm -f "$QUOTH_BIN_DIR/uninstall.command"
+rm -f "$QUOTH_BIN_DIR/quoth-audio"
+rm -f "$QUOTH_BIN_DIR/quoth-pasteboard"
+rm -f "$QUOTH_BIN_DIR/.bundle-version"
 step "Scripts removed"
 
 # ── Remove the Services workflow ──────────────────────────────────
@@ -70,8 +84,8 @@ rm -rf "$HOME/.config/quoth"
 step "Config removed"
 
 # ── Kill TTS daemon if running ───────────────────────────────────
-if [ -f "$HOME/.local/share/quoth/tts_server.pid" ]; then
-    _daemon_pid=$(cat "$HOME/.local/share/quoth/tts_server.pid" 2>/dev/null)
+if [ -f "$QUOTH_DATA_DIR/tts_server.pid" ]; then
+    _daemon_pid=$(cat "$QUOTH_DATA_DIR/tts_server.pid" 2>/dev/null)
     if [ -n "$_daemon_pid" ] && kill -0 "$_daemon_pid" 2>/dev/null; then
         if ps -p "$_daemon_pid" -o args= 2>/dev/null | grep -q tts_server; then
             kill "$_daemon_pid" 2>/dev/null || true
@@ -80,7 +94,7 @@ if [ -f "$HOME/.local/share/quoth/tts_server.pid" ]; then
 fi
 
 # ── Remove local TTS data (venv, daemon, standalone Python) ────
-rm -rf "$HOME/.local/share/quoth"
+rm -rf "$QUOTH_DATA_DIR"
 step "Local TTS data removed"
 
 # ── Remove login item ────────────────────────────────────────────
