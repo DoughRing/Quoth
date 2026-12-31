@@ -574,6 +574,44 @@ pub fn venv_python() -> PathBuf {
         .unwrap_or_else(|| data_dir().join("venv/bin/python3"))
 }
 
+/// Whether the shared local TTS environment is actually installed. Checking
+/// for `mlx_audio` as well as Python avoids treating an interrupted, bare venv
+/// as a completed installation.
+pub fn local_tts_installed() -> bool {
+    local_tts_installed_at(&venv_python())
+}
+
+fn local_tts_installed_at(python: &Path) -> bool {
+    if !is_executable_file(python) {
+        return false;
+    }
+    let Some(venv) = python.parent().and_then(Path::parent) else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(venv.join("lib")) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let name = entry.file_name();
+        name.to_string_lossy().starts_with("python")
+            && entry.path().join("site-packages/mlx_audio").is_dir()
+    })
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::metadata(path)
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
 pub fn helper_path(name: &str) -> PathBuf {
     bin_dir().join(name)
 }
@@ -1037,5 +1075,28 @@ mod tests {
             config.tts.credential_ref.as_deref(),
             Some("QUOTH_TEST_TTS_KEY")
         );
+    }
+
+    #[test]
+    fn local_tts_installation_requires_python_and_mlx_audio() {
+        let directory = tempfile::tempdir().unwrap();
+        let venv = directory.path().join("venv");
+        let python = venv.join("bin/python3");
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        fs::write(&python, b"python").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&python).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&python, permissions).unwrap();
+        }
+
+        assert!(!local_tts_installed_at(&python));
+        fs::create_dir_all(venv.join("lib/python3.12/site-packages/mlx_audio")).unwrap();
+        assert!(local_tts_installed_at(&python));
+        assert!(!local_tts_installed_at(
+            &directory.path().join("missing-python")
+        ));
     }
 }

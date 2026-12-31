@@ -1,4 +1,4 @@
-use crate::config::{helper_path, venv_python, Config};
+use crate::config::{helper_path, local_tts_installed, venv_python, Config};
 use crate::dictation::{DictationRequest, DictationSession, SessionEvent};
 use crate::hotkey_tap::{self, HotkeyEvent};
 use crate::hotkeys::Hotkey;
@@ -603,6 +603,7 @@ fn build_tray_menu(app: &AppHandle<Wry>) -> tauri::Result<Menu<Wry>> {
         .lock()
         .map(|config| config.clone())
         .unwrap_or_else(|_| Config::default());
+    let local_installed = local_tts_installed();
 
     // Keep the two groups visible in the tray menu itself. Disabled header
     // items provide the section labels without adding the outer submenus.
@@ -673,24 +674,30 @@ fn build_tray_menu(app: &AppHandle<Wry>) -> tauri::Result<Menu<Wry>> {
     menu = menu
         .text("read-selection", "Read Selection")
         .text("stop-speaking", "Stop Speaking");
-    let mut speed = SubmenuBuilder::new(app, "Speech Speed");
-    for &(id, label, value) in SPEECH_SPEED_OPTIONS {
-        let item = CheckMenuItem::with_id(
-            app,
-            id,
-            label,
-            true,
-            speed_is_selected(config.local_speed, value),
-            None::<&str>,
-        )?;
-        speed = speed.item(&item);
+    if local_installed {
+        let mut speed = SubmenuBuilder::new(app, "Speech Speed");
+        for &(id, label, value) in SPEECH_SPEED_OPTIONS {
+            let item = CheckMenuItem::with_id(
+                app,
+                id,
+                label,
+                true,
+                speed_is_selected(config.local_speed, value),
+                None::<&str>,
+            )?;
+            speed = speed.item(&item);
+        }
+        menu = menu.item(&speed.build()?);
+        menu = menu
+            .separator()
+            .text("voice-mixer", "Voice Mixer…")
+            .text("sentence-pause", "Sentence Pause…");
+    } else {
+        menu = menu
+            .separator()
+            .text("install-local-tts", "Install Local TTS…");
     }
-    menu = menu.item(&speed.build()?);
     menu = menu
-        .separator()
-        .text("install-local-tts", "Install Local TTS…")
-        .text("voice-mixer", "Voice Mixer…")
-        .text("sentence-pause", "Sentence Pause…")
         .separator()
         .text("hotkeys", "Hotkeys…")
         .separator()
@@ -771,6 +778,28 @@ fn update_tray_menu_checks(app: &AppHandle<Wry>) {
             }
             set_menu_item_checked(&menu, "dictation-cleanup", config.stt_cleanup);
             set_menu_item_checked(&menu, "dictation-ai-cleanup", config.stt_ai_cleanup);
+        });
+}
+
+/// Rebuild the tray menu when the set of available items changes, such as
+/// after a successful local TTS installation. The worker keeps Tauri's main
+/// thread responsive while native menu objects are created and replaced.
+fn refresh_tray_menu(app: &AppHandle<Wry>) {
+    let app = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("quoth-menu-refresh".into())
+        .spawn(move || {
+            let Ok(menu) = build_tray_menu(&app) else {
+                return;
+            };
+            if let Some(tray) = app.tray_by_id(TRAY_ID) {
+                if tray.set_menu(Some(menu.clone())).is_err() {
+                    return;
+                }
+            }
+            if let Ok(mut tray_menu) = app.state::<AppState>().tray_menu.lock() {
+                *tray_menu = Some(menu);
+            }
         });
 }
 
@@ -910,6 +939,9 @@ fn install_local_tts(app: &AppHandle<Wry>) {
                 "install_status",
                 serde_json::json!({ "active": false, "message": message }),
             );
+            if result.is_ok() {
+                refresh_tray_menu(&app_handle);
+            }
             if let Err(error) = result {
                 let _ = app_handle.emit("settings_error", error);
             }
