@@ -35,7 +35,7 @@ The Rust/Tauri layer communicates with local helpers over IPC or Unix sockets an
 - Preserve the existing local configuration keys and defaults, including `LOCAL_VOICE`, `LOCAL_SPEED`, `SENTENCE_PAUSE`, `STT_MODEL`, `STT_LANGUAGE`, `STT_CLEANUP`, `STT_AI_CLEANUP`, and `STT_CLEANUP_MODEL`.
 - Preserve the provider-neutral TTS interface, with Kokoro as the default local provider and optional local/HTTP API adapters. Preprocessing must remain provider-independent, and HTTP API credentials must use secure storage.
 - Preserve customizable global hotkeys through **Hotkeys…**, with the existing read-aloud, pause/resume, and dictation defaults as initial values.
-- Preserve the top-level **Dictation** and **Text to Speech** submenus, **Speech Speed**, voice mixing, sentence pause, and local installation action.
+- Preserve grouped **Dictation** and **Text to Speech** sections, **Speech Speed**, voice mixing, sentence pause, and local installation action.
 - Preserve dictation's editable, non-activating panel. Existing text is preserved and new dictation is appended; live partials and final cleanup affect only the newly dictated portion.
 - Preserve **Copy & Close**, which copies the transcript and closes the panel, along with pasteboard promise/read-receipt delivery and clipboard restoration.
 - Preserve local model selection, one-time model downloads, Microphone and Accessibility permissions, secure-input limitations, signing, DMG distribution, and self-update behavior.

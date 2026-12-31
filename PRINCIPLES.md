@@ -105,9 +105,10 @@ CLDR attributions.
 
 - Requires macOS 13+ and Apple Silicon (M1 or later) for the default local MLX
   path.
-- If the local TTS environment is missing, **Text to Speech → Install Local
-  TTS…** offers the installer. The installer creates the shared Python venv
-  with `mlx-audio` and `mlx-lm`; `mlx-lm` serves Dictation AI Cleanup only.
+- If the local TTS environment is missing, **Install Local TTS…** in the
+  **Text to Speech** section offers the installer. The installer creates the
+  shared Python venv with `mlx-audio` and `mlx-lm`; `mlx-lm` serves Dictation AI
+  Cleanup only.
   Legacy `TTS_BACKEND` and `TTS_BACKENDS_INSTALLED` keys may remain as unknown
   compatibility keys, but do not select a provider.
 - The default local path makes no cloud request after its one-time model
@@ -127,13 +128,14 @@ Python to render the UI, handle hotkeys, or manage the menu bar.
 
 ### Menu structure
 
-The menu bar has top-level **Dictation** and **Text to Speech** submenus. The
-following entries are part of the user-facing contract:
+The menu bar has grouped **Dictation** and **Text to Speech** sections, with
+selectable options shown as check items. The following entries are part of the
+user-facing contract:
 
 - **Dictation**
   - **Dictate…** opens the dictation panel.
-  - **Model** selects the local STT model.
-  - **Language** selects the dictation language hint.
+  - **Model entries** select the local STT model.
+  - **Language entries** select the dictation language hint.
   - **Filler Cleanup** controls deterministic cleanup.
   - **Dictation AI Cleanup** controls the optional local-LLM post-pass.
 - **Text to Speech**
@@ -147,7 +149,7 @@ following entries are part of the user-facing contract:
 - **Hotkeys…** opens the customizable global-hotkey settings.
 
 Update, permission, and quit items may also be present, but must not replace or
-obscure the two primary submenus.
+obscure the two primary sections.
 
 ### Speech Speed
 
@@ -193,8 +195,8 @@ or provide a lossless migration when changing its internal representation.
 
 ## Dictation
 
-Local speech-to-text is opened from **Dictation → Dictate…** or by holding the
-configured dictation hotkey. TTS and dictation share the same menu-bar app but
+Local speech-to-text is opened from **Dictate…** in the **Dictation** section
+or by holding the configured dictation hotkey. TTS and dictation share the same menu-bar app but
 retain separate playback and recording state.
 
 ### Socket session
@@ -220,7 +222,7 @@ Transcription is local-only via mlx-audio STT models, downloaded on demand:
 - `parakeet-v2` (Parakeet v2) — English.
 - `whisper-large-v3`, `whisper-large-v3-turbo` — multilingual.
 
-Selectable in **Dictation → Model** (`STT_MODEL`).
+Selectable from the model entries in the **Dictation** section (`STT_MODEL`).
 
 ### Panel invariants
 

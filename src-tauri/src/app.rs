@@ -10,12 +10,43 @@ use std::io::Write;
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::menu::{Menu, MenuBuilder, SubmenuBuilder};
+use tauri::menu::{CheckMenuItem, Menu, MenuBuilder, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, Wry};
 
 const DICTATION_WINDOW: &str = "dictation";
 const TRAY_ID: &str = "quoth-tray";
+
+// Menu options are kept in one place so their IDs, values, labels, and checked
+// states cannot drift apart. Each model/language entry is (menu ID, value, label).
+const STT_MODEL_OPTIONS: &[(&str, &str, &str)] = &[
+    ("model-parakeet-v3", "parakeet-v3", "Parakeet v3"),
+    ("model-parakeet-v2", "parakeet-v2", "Parakeet v2"),
+    (
+        "model-whisper-large-v3",
+        "whisper-large-v3",
+        "Whisper large-v3",
+    ),
+    (
+        "model-whisper-large-v3-turbo",
+        "whisper-large-v3-turbo",
+        "Whisper large-v3 Turbo",
+    ),
+];
+const STT_LANGUAGE_OPTIONS: &[(&str, &str, &str)] = &[
+    ("language-en", "en", "English"),
+    ("language-auto", "auto", "Auto-detect (Whisper)"),
+];
+const SPEECH_SPEED_OPTIONS: &[(&str, &str, f64)] = &[
+    ("speed-0.5", "0.5×", 0.5),
+    ("speed-0.75", "0.75×", 0.75),
+    ("speed-0.9", "0.9×", 0.9),
+    ("speed-1", "1×", 1.0),
+    ("speed-1.1", "1.1×", 1.1),
+    ("speed-1.25", "1.25×", 1.25),
+    ("speed-1.5", "1.5×", 1.5),
+    ("speed-2", "2×", 2.0),
+];
 
 /// The subset of the on-disk configuration exposed by the dictation panel.
 /// Serde's camelCase names are part of the frontend invoke contract.
@@ -96,6 +127,7 @@ pub struct AppState {
     config: Mutex<Config>,
     dictation: Mutex<DictationState>,
     tts: Mutex<TtsState>,
+    tray_menu: Mutex<Option<Menu<Wry>>>,
 }
 
 impl AppState {
@@ -105,6 +137,7 @@ impl AppState {
             config: Mutex::new(config),
             dictation: Mutex::new(DictationState::default()),
             tts: Mutex::new(TtsState::default()),
+            tray_menu: Mutex::new(None),
         }
     }
 }
@@ -127,6 +160,9 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle();
             let menu = build_tray_menu(handle)?;
+            if let Ok(mut tray_menu) = handle.state::<AppState>().tray_menu.lock() {
+                *tray_menu = Some(menu.clone());
+            }
             TrayIconBuilder::<Wry>::with_id(TRAY_ID)
                 .icon_templated(tray_icon())
                 .tooltip("Quoth")
@@ -153,7 +189,11 @@ fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
 }
 
 #[tauri::command]
-fn save_settings(settings: Settings, state: State<'_, AppState>) -> Result<(), String> {
+fn save_settings(
+    settings: Settings,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<(), String> {
     if settings.model.trim().is_empty() {
         return Err("transcription model cannot be empty".into());
     }
@@ -163,15 +203,19 @@ fn save_settings(settings: Settings, state: State<'_, AppState>) -> Result<(), S
     let hotkey = Hotkey::parse(&settings.hotkey)
         .map_err(|error| format!("invalid dictation hotkey: {error}"))?;
 
-    let mut config = state
-        .config
-        .lock()
-        .map_err(|_| "settings lock is poisoned".to_string())?;
-    config.stt_model = settings.model;
-    config.stt_language = settings.language;
-    config.stt_cleanup = settings.clean_fillers;
-    config.hotkeys.dictate = hotkey;
-    config.save().map_err(|error| error.to_string())
+    {
+        let mut config = state
+            .config
+            .lock()
+            .map_err(|_| "settings lock is poisoned".to_string())?;
+        config.stt_model = settings.model;
+        config.stt_language = settings.language;
+        config.stt_cleanup = settings.clean_fillers;
+        config.hotkeys.dictate = hotkey;
+        config.save().map_err(|error| error.to_string())?;
+    }
+    update_tray_menu_checks(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -553,55 +597,149 @@ fn clean_transcript(text: &str, config: &Config) -> Result<String, String> {
 }
 
 fn build_tray_menu(app: &AppHandle<Wry>) -> tauri::Result<Menu<Wry>> {
-    let model = SubmenuBuilder::new(app, "Model")
-        .text("model-parakeet-v3", "Parakeet v3")
-        .text("model-parakeet-v2", "Parakeet v2")
-        .text("model-whisper-large-v3", "Whisper large-v3")
-        .text("model-whisper-large-v3-turbo", "Whisper large-v3-turbo")
-        .build()?;
-    let language = SubmenuBuilder::new(app, "Language")
-        .text("language-en", "English")
-        .text("language-auto", "Auto-detect (Whisper)")
-        .build()?;
-    let dictation = SubmenuBuilder::new(app, "Dictation")
-        .text("dictate", "Dictate…")
-        .separator()
-        .item(&model)
-        .item(&language)
-        .separator()
-        .text("dictation-cleanup", "Deterministic Cleanup")
-        .text("dictation-ai-cleanup", "Dictation AI Cleanup")
-        .build()?;
+    let config = app
+        .state::<AppState>()
+        .config
+        .lock()
+        .map(|config| config.clone())
+        .unwrap_or_else(|_| Config::default());
 
-    let speed = SubmenuBuilder::new(app, "Speech Speed")
-        .text("speed-0.5", "0.5×")
-        .text("speed-0.75", "0.75×")
-        .text("speed-0.9", "0.9×")
-        .text("speed-1", "1×")
-        .text("speed-1.1", "1.1×")
-        .text("speed-1.25", "1.25×")
-        .text("speed-1.5", "1.5×")
-        .text("speed-2", "2×")
-        .build()?;
-    let text_to_speech = SubmenuBuilder::new(app, "Text to Speech")
+    // Keep the two groups visible in the tray menu itself. Disabled header
+    // items provide the section labels without introducing another submenu.
+    let mut menu = MenuBuilder::new(app);
+    menu = menu.item(&MenuItem::with_id(
+        app,
+        "dictation-header",
+        "Dictation",
+        false,
+        None::<&str>,
+    )?);
+    menu = menu.text("dictate", "Dictate…");
+
+    for &(id, value, label) in STT_MODEL_OPTIONS {
+        let item = CheckMenuItem::with_id(
+            app,
+            id,
+            format!("Model: {label}"),
+            true,
+            config.stt_model.as_str() == value,
+            None::<&str>,
+        )?;
+        menu = menu.item(&item);
+    }
+    for &(id, value, label) in STT_LANGUAGE_OPTIONS {
+        let item = CheckMenuItem::with_id(
+            app,
+            id,
+            format!("Language: {label}"),
+            true,
+            config.stt_language.as_str() == value,
+            None::<&str>,
+        )?;
+        menu = menu.item(&item);
+    }
+    let deterministic = CheckMenuItem::with_id(
+        app,
+        "dictation-cleanup",
+        "Deterministic Cleanup",
+        true,
+        config.stt_cleanup,
+        None::<&str>,
+    )?;
+    menu = menu.item(&deterministic);
+    let ai_cleanup = CheckMenuItem::with_id(
+        app,
+        "dictation-ai-cleanup",
+        "Dictation AI Cleanup",
+        true,
+        config.stt_ai_cleanup,
+        None::<&str>,
+    )?;
+    menu = menu.item(&ai_cleanup);
+
+    menu = menu.separator().item(&MenuItem::with_id(
+        app,
+        "tts-header",
+        "Text to Speech",
+        false,
+        None::<&str>,
+    )?);
+    menu = menu
         .text("read-selection", "Read Selection")
-        .text("stop-speaking", "Stop Speaking")
-        .separator()
-        .item(&speed)
+        .text("stop-speaking", "Stop Speaking");
+    for &(id, label, value) in SPEECH_SPEED_OPTIONS {
+        let item = CheckMenuItem::with_id(
+            app,
+            id,
+            format!("Speech Speed: {label}"),
+            true,
+            speed_is_selected(config.local_speed, value),
+            None::<&str>,
+        )?;
+        menu = menu.item(&item);
+    }
+    menu = menu
         .separator()
         .text("install-local-tts", "Install Local TTS…")
         .text("voice-mixer", "Voice Mixer…")
         .text("sentence-pause", "Sentence Pause…")
-        .build()?;
-
-    MenuBuilder::new(app)
-        .item(&dictation)
-        .item(&text_to_speech)
         .separator()
         .text("hotkeys", "Hotkeys…")
         .separator()
-        .text("quit", "Quit")
-        .build()
+        .text("quit", "Quit");
+    menu.build()
+}
+
+fn speed_is_selected(configured: f64, candidate: f64) -> bool {
+    // Configuration is decimal text, while the menu values are Rust floats.
+    // A tiny tolerance avoids losing the checkmark after a save/reload cycle.
+    (configured - candidate).abs() < 0.000001
+}
+
+fn set_menu_item_checked(menu: &Menu<Wry>, id: &str, checked: bool) {
+    if let Some(item) = menu.get(id) {
+        if let Some(item) = item.as_check_menuitem() {
+            let _ = item.set_checked(checked);
+        }
+    }
+}
+
+fn update_tray_menu_checks(app: &AppHandle<Wry>) {
+    // Tauri's menu setters wait for the main thread. Menu events are already
+    // being handled there, so perform the updates on a worker instead of
+    // deadlocking the event loop. The tray_menu lock serializes workers; each
+    // worker reads the latest config after acquiring it, preventing stale
+    // checkmarks when several selections happen in quick succession.
+    let app = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("quoth-menu-checks".into())
+        .spawn(move || {
+            let state = app.state::<AppState>();
+            let Ok(menu_guard) = state.tray_menu.lock() else {
+                return;
+            };
+            let config = {
+                let Ok(config) = state.config.lock() else {
+                    return;
+                };
+                config.clone()
+            };
+            let Some(menu) = (*menu_guard).clone() else {
+                return;
+            };
+
+            for &(id, value, _) in STT_MODEL_OPTIONS {
+                set_menu_item_checked(&menu, id, config.stt_model.as_str() == value);
+            }
+            for &(id, value, _) in STT_LANGUAGE_OPTIONS {
+                set_menu_item_checked(&menu, id, config.stt_language.as_str() == value);
+            }
+            for &(id, _, value) in SPEECH_SPEED_OPTIONS {
+                set_menu_item_checked(&menu, id, speed_is_selected(config.local_speed, value));
+            }
+            set_menu_item_checked(&menu, "dictation-cleanup", config.stt_cleanup);
+            set_menu_item_checked(&menu, "dictation-ai-cleanup", config.stt_ai_cleanup);
+        });
 }
 
 fn handle_menu_event(app: &AppHandle<Wry>, event: tauri::menu::MenuEvent) {
@@ -646,12 +784,15 @@ fn handle_menu_event(app: &AppHandle<Wry>, event: tauri::menu::MenuEvent) {
 
 fn update_config(app: &AppHandle<Wry>, update: impl FnOnce(&mut Config)) {
     let state = app.state::<AppState>();
-    if let Ok(mut config) = state.config.lock() {
-        update(&mut config);
-        if let Err(error) = config.save() {
-            let _ = app.emit("settings_error", error.to_string());
+    {
+        if let Ok(mut config) = state.config.lock() {
+            update(&mut config);
+            if let Err(error) = config.save() {
+                let _ = app.emit("settings_error", error.to_string());
+            }
         }
-    };
+    }
+    update_tray_menu_checks(app);
 }
 
 fn open_hotkeys(app: &AppHandle<Wry>) {
@@ -1272,5 +1413,13 @@ mod tests {
         let mut state = TtsState::default();
         assert_eq!(state.toggle_pause(), None);
         assert!(!state.paused);
+    }
+
+    #[test]
+    fn speech_speed_selection_tracks_the_configured_value() {
+        assert!(speed_is_selected(1.25, 1.25));
+        assert!(speed_is_selected(1.25 + f64::EPSILON, 1.25));
+        assert!(!speed_is_selected(1.25, 1.0));
+        assert!(!speed_is_selected(f64::NAN, 1.0));
     }
 }

@@ -32,7 +32,7 @@
 2. Open it and **drag Quoth to Applications**.
 3. The first time, **right-click Quoth → Open** and click **Open** (it's self-signed rather than App-Store signed, so macOS asks once).
 4. The **waveform icon** appears in your menu bar. On first launch macOS asks for **Accessibility** permission — click **Allow** so the `⌥⇧/` hotkey works.
-5. Click the icon → **Text to Speech → Install Local TTS…** to set up local TTS (and dictation) the first time. You only see this item if the local TTS environment is missing.
+5. Click the icon → **Install Local TTS…** in the **Text to Speech** section to set up local TTS (and dictation) the first time. You only see this item if the local TTS environment is missing.
 
 The download is tiny because local TTS and dictation are **opt-in** — the first time you use each, the app downloads only what it needs: the **Kokoro** voice model (~350 MB) for the default local TTS provider, dictation **STT** models on demand (Parakeet or Whisper) when you first record, and a local **LLM** (~7.5 GB) only if you turn on **Dictation AI Cleanup**. These model downloads are one-time network operations; speech generation and transcription then run on your Mac when using the default local providers.
 
@@ -49,7 +49,7 @@ Once installed, the **waveform icon** appears in your menu bar. On first launch 
 - **Select any text** in any app → press `⌥⇧/` (the default; customize it with **Hotkeys…**) → audio plays
 - **Press `⌥⇧/` again** while audio is playing → stops immediately
 - **Press `⌥Space`** while audio is playing → pause; press again → resume (no need to reselect the text; customize with **Hotkeys…**)
-- **Hold `⌥⇧'`** (the default; customize it with **Hotkeys…**) → talk, release → stop; the dictation panel opens (or click the menu bar icon → **Dictation → Dictate…**)
+- **Hold `⌥⇧'`** (the default; customize it with **Hotkeys…**) → talk, release → stop; the dictation panel opens (or click the menu bar icon → **Dictate…** in the **Dictation** section)
 
 The waveform icon pulses while audio is being generated and played, and switches to a **pause** glyph while paused, so you always know its state. Open the menu bar dropdown to see an approximate **progress percentage** for the current reading. (`⌥Space` only intercepts the key while audio is playing or paused, so it still types a non-breaking space at all other times.)
 
@@ -59,7 +59,7 @@ With the default local providers, text and audio processing stay on your Mac aft
 
 ## Menu bar and settings
 
-Click the **waveform icon** in the menu bar. The menu is organized into top-level **Dictation** and **Text to Speech** submenus. If local TTS isn't installed yet, **Text to Speech** shows **Install Local TTS…**. **Hotkeys…** opens customizable settings for the read-aloud, pause/resume, and dictation shortcuts.
+Click the **waveform icon** in the menu bar. The menu is organized into grouped **Dictation** and **Text to Speech** sections, with checkmarks showing the active selections. If local TTS isn't installed yet, the **Text to Speech** section includes **Install Local TTS…**. **Hotkeys…** opens customizable settings for the read-aloud, pause/resume, and dictation shortcuts.
 
 ### Text to Speech settings
 
@@ -76,7 +76,7 @@ Settings take effect immediately — no restart needed.
 
 | Setting | Options |
 |---------|---------|
-| **Dictation → Model** | **Parakeet TDT 0.6B v3** (default, quality-first) · **Parakeet v2** (English) · **Whisper large-v3** · **Whisper large-v3-turbo** (multilingual). Models download on demand the first time they are used; each download is a one-time network operation. |
+| **Model entries in the Dictation section** | **Parakeet TDT 0.6B v3** (default, quality-first) · **Parakeet v2** (English) · **Whisper large-v3** · **Whisper large-v3-turbo** (multilingual). Models download on demand the first time they are used; each download is a one-time network operation. |
 | **Dictation AI Cleanup** | On/off (default off). When on, a local LLM does a post-pass on the transcript: removes fillers and self-corrections, fixes punctuation and casing, and preserves meaning, numbers, and names (with support for a vocabulary list). A faithfulness guard falls back to the deterministic/raw transcript if the model changes content. |
 | **Deterministic cleanup** | On by default (`STT_CLEANUP`). Removes fillers (um, uh), stutters, false starts, and repeated words before any LLM pass. |
 
@@ -86,12 +86,12 @@ Settings take effect immediately — no restart needed.
 
 Quoth also does speech-to-text, entirely on your Mac after the one-time model downloads.
 
-- **Open the dictation panel** from the menu bar icon → **Dictation → Dictate…**, or **hold `⌥⇧'`** to talk and release to stop. The shortcut can be changed in **Hotkeys…**.
+- **Open the dictation panel** from the menu bar icon → **Dictate…** in the **Dictation** section, or **hold `⌥⇧'`** to talk and release to stop. The shortcut can be changed in **Hotkeys…**.
 - The panel is a **non-activating editable text box**: words appear live as you speak — confirmed text solid, tentative words dimmed — and you can edit the transcript before sending it. Existing text is preserved, and new dictation is appended rather than replacing what is already there. Live text is provisional until the final pass replaces the newly dictated portion.
 - **Buttons:** **Paste (⏎)** pastes into the app you were in before opening the panel, **Copy & Close (⌥⏎)** copies the transcript and closes the panel, **Clear** empties it, **Record/Stop** starts and stops recording, and **Esc** discards the transcript and closes the panel.
 - **Paste safety:** Paste uses a pasteboard promise plus a read receipt and restores your previous clipboard after the target app reads it. If the target app never reads it, the transcript stays on the clipboard and the panel tells you so.
 - **Cleanup:** deterministic filler removal (um/uh, stutters, false starts, repeated words) is on by default. Optional **Dictation AI Cleanup** runs a local LLM post-pass with a faithfulness guard that falls back to the deterministic/raw transcript if the model changes content.
-- **Models:** transcription uses mlx-audio STT models — Parakeet TDT 0.6B v3 is the default (quality-first), with Whisper large-v3 / large-v3-turbo (multilingual) and Parakeet v2 (English) selectable in the **Dictation → Model** menu. Models download on demand the first time they are used; those are one-time network operations.
+- **Models:** transcription uses mlx-audio STT models — Parakeet TDT 0.6B v3 is the default (quality-first), with Whisper large-v3 / large-v3-turbo (multilingual) and Parakeet v2 (English) selectable from the model entries in the **Dictation** section. Models download on demand the first time they are used; those are one-time network operations.
 - **Permissions:** Dictation needs **Microphone** permission in addition to Accessibility. It does not work in secure-input fields (such as password prompts or terminals with secure keyboard entry).
 
 ## Kokoro voices
@@ -111,7 +111,7 @@ Quoth also does speech-to-text, entirely on your Mac after the one-time model do
 | Emma | British, warm |
 | George | British, deep |
 
-Open **Text to Speech → Voice Mixer…** to blend any of these: each voice gets a 0–100% slider, and Quoth speaks a normalized weighted sum of their style packs. A single voice at 100% is saved as a plain preset, so nothing changes if you don't open the mixer.
+Open **Voice Mixer…** in the **Text to Speech** section to blend any of these: each voice gets a 0–100% slider, and Quoth speaks a normalized weighted sum of their style packs. A single voice at 100% is saved as a plain preset, so nothing changes if you don't open the mixer.
 
 ## Uninstall
 
@@ -135,11 +135,11 @@ Open **Text to Speech → Voice Mixer…** to blend any of these: each voice get
 |---------|-----|
 | `⌥⇧/` does nothing | Grant Accessibility permission when prompted, or check System Settings → Privacy & Security → Accessibility |
 | Waveform icon not in menu bar | Open **Quoth** from your Applications folder (or Launchpad). If it still doesn't appear, re-download the DMG and replace the app |
-| Local TTS won't start | Install it from the menu bar icon → **Text to Speech → Install Local TTS…**. Quoth sets up a Python environment automatically (downloading a standalone Python if none is found). If it fails, check `~/.local/share/quoth/tts.log` |
+| Local TTS won't start | Install it from the menu bar icon → **Install Local TTS…** in the **Text to Speech** section. Quoth sets up a Python environment automatically (downloading a standalone Python if none is found). If it fails, check `~/.local/share/quoth/tts.log` |
 | Local TTS is slow | Check `~/.local/share/quoth/tts.log` for errors. The TTS daemon keeps the model loaded and warmed up in memory so requests are near-instant |
 | Dictation hotkey or microphone does nothing | Grant Microphone permission when prompted, or check System Settings → Privacy & Security → Microphone → enable **Quoth**. Dictation also relies on Accessibility, already used for the hotkeys; customize the shortcut in **Hotkeys…** |
 | Dictation doesn't work in a field | Quoth cannot record or paste into secure-input fields (password prompts, some terminals with secure keyboard entry). Use **Copy & Close (⌥⏎)** from the panel instead |
-| Local dictation won't start | The STT model downloads on demand the first time you record as a one-time network operation. If it still fails, re-run **Text to Speech → Install Local TTS…** and check the logs in `~/.local/share/quoth/` |
+| Local dictation won't start | The STT model downloads on demand the first time you record as a one-time network operation. If it still fails, re-run **Install Local TTS…** in the **Text to Speech** section and check the logs in `~/.local/share/quoth/` |
 | Dictation pasted nothing | If the target app never read the pasteboard, Quoth leaves the transcript on the clipboard and says so in the panel — press `⌘V` to paste it yourself |
 | Audio playback issues | Set `QUOTH_NO_QUEUE_PLAYER=1` to fall back to afplay (slower but simpler) |
 
