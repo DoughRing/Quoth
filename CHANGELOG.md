@@ -35,7 +35,7 @@
 
 - **Native dictation integration hardening** — the Rust/Tauri panel now has a real **Hotkeys…** editor for all three global shortcuts, generation-safe hotkey starts with synchronized editor text, native pasteboard snapshot/read-receipt restoration, automatic Dictation AI Cleanup with the configured cleanup model, and consistent `QUOTH_DATA_DIR` / `TTS_SOCK` handling. Tray refreshes and checkmark updates are serialized to prevent stale menu state.
 
-- **Pause/resume no longer restarts read-aloud.** The Rust app keeps the original synthesis request and audio process alive across pause/resume, so Resume continues at the saved playback position instead of copying the selection and synthesizing from the beginning again.
+- **Pause/resume preserves playback position without stutter.** The Rust app keeps the original synthesis request and uses the deployed `AVAudioPlayer` queue helper when available, so Resume continues at the saved audio position instead of copying the selection, synthesizing again, or relying on `afplay` process suspension. The existing `afplay` path remains a fallback for development bundles without the helper.
 
 - **Cold-start local TTS no longer runs Kokoro unpatched.** When the TTS daemon was unavailable, `speak.sh` fell back to `python -m mlx_audio.tts.generate`, which bypassed both of the daemon's Kokoro patches. On that path the iSTFTNet `SineGen` crash was live again (and because only a *first*-sentence failure raises a dialog, every later sentence was dropped in silence), and **Voice Mixer blend specs failed outright** — mlx-audio tried to load a voice file literally named `am_eric:0.6.safetensors`. The fallback now goes through a new `tts_server.py --oneshot` mode, so it applies exactly the same patches as the daemon.
 

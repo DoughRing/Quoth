@@ -7,9 +7,13 @@ import AVFoundation
 import CoreAudio
 import Foundation
 
-// Ignore SIGUSR1 immediately so an early hotkey signal cannot terminate the process.
-// play-queue installs its DispatchSource handler before starting the stdin reader.
+// Ignore pause/resume signals immediately so an early hotkey signal cannot
+// terminate the process. play-queue installs its DispatchSources before starting
+// the stdin reader. SIGUSR1 remains the legacy toggle; SIGUSR2/SIGIO are
+// explicit pause/resume commands used by the Rust player.
 signal(SIGUSR1, SIG_IGN)
+signal(SIGUSR2, SIG_IGN)
+signal(SIGIO, SIG_IGN)
 
 func getDefaultOutputDevice() -> AudioDeviceID? {
     var deviceID: AudioDeviceID = kAudioObjectUnknown
@@ -198,8 +202,9 @@ class QueuePlayer: NSObject, AVAudioPlayerDelegate {
     // 5th STATUS_FILE line: the paused position in seconds while paused, or -1
     // while playing.  On resume the start epoch is rewritten to (now − position)
     // so the app's wall-clock progress estimate stays accurate afterwards.
-    func togglePause() {
-        paused.toggle()
+    func setPaused(_ newValue: Bool) {
+        guard paused != newValue else { return }
+        paused = newValue
         guard let item = currentItem, let player = item.player else { return }  // nothing loaded yet
         if paused {
             player.pause()
@@ -211,6 +216,10 @@ class QueuePlayer: NSObject, AVAudioPlayerDelegate {
                 finishCurrent(player: player)
             }
         }
+    }
+
+    func togglePause() {
+        setPaused(!paused)
     }
 
     private func writeStatus(_ item: PlayItem, pausedTime: Double, epochOverride: Double? = nil) {
@@ -228,16 +237,27 @@ func runPlayQueue() -> Never {
     signal(SIGINT) { _ in exit(0) }
     let qp = QueuePlayer()
 
-    // SIGUSR1 → toggle pause/resume.  Serviced on the main queue (drained by the
-    // run loop below) so the handler can safely touch AVAudioPlayer + write files.
-    // Install the source before the stdin reader can produce audio callbacks.
+    // SIGUSR1 is the legacy toggle used by the Swift app. SIGUSR2 and SIGIO
+    // are explicit pause/resume commands used by the Rust player, so rapid
+    // transitions cannot leave the helper toggling out of sync with the app.
+    // All handlers run on the main queue and can safely touch AVAudioPlayer.
+    // Install the sources before the stdin reader can produce audio callbacks.
     let pauseSignal = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
     pauseSignal.setEventHandler { qp.togglePause() }
     pauseSignal.resume()
+    let rustPauseSignal = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+    rustPauseSignal.setEventHandler { qp.setPaused(true) }
+    rustPauseSignal.resume()
+    let rustResumeSignal = DispatchSource.makeSignalSource(signal: SIGIO, queue: .main)
+    rustResumeSignal.setEventHandler { qp.setPaused(false) }
+    rustResumeSignal.resume()
     qp.start()
 
     CFRunLoopRun()
-    _ = pauseSignal  // keep the source alive for the run loop's lifetime
+    // Keep the sources alive for the run loop's lifetime.
+    _ = pauseSignal
+    _ = rustPauseSignal
+    _ = rustResumeSignal
     exit(0)
 }
 

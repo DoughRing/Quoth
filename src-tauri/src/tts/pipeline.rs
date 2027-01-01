@@ -23,6 +23,8 @@ pub trait AudioPlayback: Send + Sync {
     fn play(&self, response: &TtsResponse, cancel: &CancellationToken) -> Result<(), TtsError>;
 }
 
+/// Native playback uses the deployed AVAudioPlayer helper when available.
+/// The legacy name is retained for compatibility with the original backend.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AfplayPlayback;
 
@@ -294,6 +296,7 @@ pub(crate) fn play_with_afplay(
     response: &TtsResponse,
     cancel: &CancellationToken,
 ) -> Result<(), TtsError> {
+    use std::os::unix::fs::PermissionsExt;
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
@@ -324,6 +327,16 @@ pub(crate) fn play_with_afplay(
     ));
     let result = (|| -> Result<(), TtsError> {
         std::fs::write(&path, &response.audio)?;
+        let helper = crate::config::helper_path("quoth-audio");
+        let queue_player_disabled = std::env::var("QUOTH_NO_QUEUE_PLAYER")
+            .map(|value| !value.is_empty())
+            .unwrap_or(false);
+        let helper_is_executable = std::fs::metadata(&helper)
+            .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+        if helper_is_executable && !queue_player_disabled {
+            return play_with_quoth_audio(&helper, &path, cancel);
+        }
         let mut child = Command::new("afplay")
             .arg(&path)
             .stdin(Stdio::null())
@@ -331,9 +344,9 @@ pub(crate) fn play_with_afplay(
             .stderr(Stdio::null())
             .spawn()?;
 
-        // afplay has no pause command of its own. Suspending and continuing the
-        // same process keeps its audio position and, importantly, does not cause
-        // the app to synthesize or play the selection again on Resume.
+        // afplay is only the fallback when the native helper is unavailable.
+        // The deployed quoth-audio helper uses AVAudioPlayer.pause()/play() so
+        // pause does not depend on process suspension or buffered audio.
         fn signal_child(child: &Child, signal: i32) -> Result<(), TtsError> {
             let result = unsafe { libc::kill(child.id() as i32, signal) };
             if result == 0 {
@@ -389,6 +402,144 @@ pub(crate) fn play_with_afplay(
     // This also runs when writing or spawning afplay fails, before the child
     // cleanup above has a chance to run.
     let _ = std::fs::remove_file(path);
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn play_with_quoth_audio(
+    helper: &std::path::Path,
+    audio_path: &std::path::Path,
+    cancel: &CancellationToken,
+) -> Result<(), TtsError> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let status_path = audio_path.with_extension("status");
+    let result = (|| -> Result<(), TtsError> {
+        let epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        let mut child = Command::new(helper)
+            .arg("play-queue")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| TtsError::Provider("quoth-audio did not provide stdin".into()))?;
+        let request = format!(
+            "{}\t{:.3}\t0\t0\t{}\t0\n",
+            audio_path.display(),
+            epoch,
+            status_path.display()
+        );
+        if let Err(error) = stdin.write_all(request.as_bytes()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(TtsError::Io(error));
+        }
+        drop(stdin);
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| TtsError::Provider("quoth-audio did not provide stdout".into()))?;
+        let (sender, receiver) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if sender.send(line.trim_end().to_owned()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        // The helper ignores its signals until its dispatch sources are
+        // installed. Its first output is printed after that setup, so wait for
+        // it before signalling a pause requested during process startup.
+        let mut ready = false;
+        let mut signalled_paused = false;
+        let mut done = false;
+        let result = loop {
+            if cancel.is_cancelled() {
+                break Err(TtsError::Cancelled);
+            }
+
+            // Drain output before checking the pause state. Otherwise a helper
+            // that has already emitted its ready line can miss a startup pause.
+            while let Ok(line) = receiver.try_recv() {
+                ready = true;
+                if line == "DONE" {
+                    done = true;
+                }
+            }
+
+            let paused = cancel.is_paused();
+            if ready && paused != signalled_paused {
+                // SIGUSR2 and SIGIO are explicit commands, unlike the legacy
+                // SIGUSR1 toggle used by the Swift app.
+                let signal = if paused { libc::SIGUSR2 } else { libc::SIGIO };
+                let result = unsafe { libc::kill(child.id() as i32, signal) };
+                if result != 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::ESRCH) {
+                        break Err(TtsError::Io(error));
+                    }
+                }
+                signalled_paused = paused;
+            }
+
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    break if status.success() && done {
+                        Ok(())
+                    } else if status.success() {
+                        Err(TtsError::Provider(
+                            "quoth-audio exited before completing playback".into(),
+                        ))
+                    } else {
+                        Err(TtsError::Provider(format!(
+                            "quoth-audio exited with {status}"
+                        )))
+                    };
+                }
+                Ok(None) => {
+                    if done {
+                        break Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => break Err(TtsError::Io(error)),
+            }
+        };
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let mut error_output = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut error_output);
+        }
+        let _ = reader.join();
+        if result.is_ok() && error_output.lines().any(|line| line.starts_with("ERROR:")) {
+            Err(TtsError::Provider(error_output.trim().to_owned()))
+        } else {
+            result
+        }
+    })();
+    let _ = std::fs::remove_file(&status_path);
     result
 }
 
@@ -624,5 +775,99 @@ mod tests {
             split_sentences("She asked “Really?” Then left."),
             vec!["She asked “Really?”", "Then left."]
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quoth_audio_playback_toggles_pause_and_resume() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        fn wait_for_event(path: &Path, event: &str) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if std::fs::read_to_string(path)
+                    .map(|contents| contents.lines().any(|line| line == event))
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            false
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let helper = directory.path().join("quoth-audio");
+        let log = directory.path().join("events");
+        let audio = directory.path().join("audio.wav");
+        std::fs::write(&audio, b"audio").unwrap();
+        let script = r#"#!/usr/bin/env python3
+import signal, sys, time
+log = LOG_PATH
+paused = False
+def set_paused(value):
+    global paused
+    if paused == value:
+        return
+    paused = value
+    with open(log, "a") as stream:
+        stream.write(("pause" if paused else "resume") + "\n")
+def pause(signum, frame):
+    set_paused(True)
+def resume(signum, frame):
+    set_paused(False)
+signal.signal(signal.SIGUSR2, pause)
+signal.signal(signal.SIGIO, resume)
+sys.stdin.readline()
+with open(log, "a") as stream:
+    stream.write("ready\n")
+print("1.000", flush=True)
+deadline = time.time() + 2
+while time.time() < deadline:
+    time.sleep(0.05)
+print("DONE", flush=True)
+"#
+        .replace("LOG_PATH", &format!("{:?}", log.to_string_lossy()));
+        std::fs::write(&helper, script).unwrap();
+        let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&helper, permissions).unwrap();
+
+        let cancel = CancellationToken::new();
+        let playback_cancel = cancel.clone();
+        let playback_helper = helper.clone();
+        let playback_audio = audio.clone();
+        let playback = thread::spawn(move || {
+            play_with_quoth_audio(&playback_helper, &playback_audio, &playback_cancel)
+        });
+
+        // Pause immediately, before the helper has emitted its ready line.
+        // This covers the startup signal race as well as ordinary toggling.
+        cancel.pause();
+        let paused = wait_for_event(&log, "pause");
+        let ready = wait_for_event(&log, "ready");
+        if paused {
+            cancel.resume();
+        }
+        let resumed = paused && wait_for_event(&log, "resume");
+        cancel.cancel();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = playback.join().unwrap();
+            let _ = sender.send(result);
+        });
+        let result = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("quoth-audio playback did not exit");
+
+        assert!(ready, "fake quoth-audio did not start");
+        assert!(paused, "pause was not signalled to quoth-audio");
+        assert!(resumed, "resume was not signalled to quoth-audio");
+        assert!(matches!(result, Err(TtsError::Cancelled)));
+        let events = std::fs::read_to_string(log).unwrap();
+        assert!(events.find("pause").unwrap() < events.find("resume").unwrap());
     }
 }
