@@ -2,18 +2,16 @@
 // Usage: quoth-audio is-muted     → exit 0 if muted, 1 if not
 //        quoth-audio unmute       → exit 0 on success, 1 on failure
 //        quoth-audio play-queue   → gapless audio queue player (stdin/stdout)
+//        quoth-audio play-queue --rust → command-driven Rust playback
 
 import AVFoundation
 import CoreAudio
 import Foundation
 
-// Ignore pause/resume signals immediately so an early hotkey signal cannot
-// terminate the process. play-queue installs its DispatchSources before starting
-// the stdin reader. SIGUSR1 remains the legacy toggle; SIGUSR2/SIGIO are
-// explicit pause/resume commands used by the Rust player.
+// Ignore SIGUSR1 immediately so an early hotkey signal cannot terminate the
+// process. play-queue installs its DispatchSource handler before starting the
+// stdin reader. Rust uses ordered stdin commands instead of signals.
 signal(SIGUSR1, SIG_IGN)
-signal(SIGUSR2, SIG_IGN)
-signal(SIGIO, SIG_IGN)
 
 func getDefaultOutputDevice() -> AudioDeviceID? {
     var deviceID: AudioDeviceID = kAudioObjectUnknown
@@ -85,10 +83,35 @@ class QueuePlayer: NSObject, AVAudioPlayerDelegate {
     private var playing = false
     private var paused = false            // toggled by SIGUSR1 (pause hotkey)
     private var stdinOpen = true
+    private var manualStart = false       // Rust holds the first item until START
+    private var started = false
+
+    func useManualStart() {
+        manualStart = true
+    }
 
     func start() {
         DispatchQueue.global().async { [self] in
             while let line = readLine() {
+                // Rust keeps stdin open and sends ordered commands. The manual
+                // start gate prevents a short item from finishing before a
+                // startup PAUSE command has been applied.
+                if line == "START" || line == "PAUSE" || line == "RESUME" {
+                    DispatchQueue.main.async { [self] in
+                        switch line {
+                        case "START":
+                            self.started = true
+                            if !self.playing { self.playNext() }
+                        case "PAUSE":
+                            self.setPaused(true)
+                        case "RESUME":
+                            self.setPaused(false)
+                        default:
+                            break
+                        }
+                    }
+                    continue
+                }
                 let parts = line.split(separator: "\t", maxSplits: 5, omittingEmptySubsequences: false)
                 guard parts.count >= 5 else { continue }
                 let path = String(parts[0])
@@ -137,6 +160,7 @@ class QueuePlayer: NSObject, AVAudioPlayerDelegate {
     }
 
     private func playNext() {
+        guard !manualStart || started else { return }
         while true {
             guard !queue.isEmpty else {
                 current = nil
@@ -237,27 +261,18 @@ func runPlayQueue() -> Never {
     signal(SIGINT) { _ in exit(0) }
     let qp = QueuePlayer()
 
-    // SIGUSR1 is the legacy toggle used by the Swift app. SIGUSR2 and SIGIO
-    // are explicit pause/resume commands used by the Rust player, so rapid
-    // transitions cannot leave the helper toggling out of sync with the app.
-    // All handlers run on the main queue and can safely touch AVAudioPlayer.
-    // Install the sources before the stdin reader can produce audio callbacks.
+    // SIGUSR1 remains the legacy toggle used by the Swift app. Rust uses the
+    // ordered START/PAUSE/RESUME commands on stdin instead.
     let pauseSignal = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
     pauseSignal.setEventHandler { qp.togglePause() }
     pauseSignal.resume()
-    let rustPauseSignal = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
-    rustPauseSignal.setEventHandler { qp.setPaused(true) }
-    rustPauseSignal.resume()
-    let rustResumeSignal = DispatchSource.makeSignalSource(signal: SIGIO, queue: .main)
-    rustResumeSignal.setEventHandler { qp.setPaused(false) }
-    rustResumeSignal.resume()
+    if CommandLine.arguments.contains("--rust") {
+        qp.useManualStart()
+    }
     qp.start()
 
     CFRunLoopRun()
-    // Keep the sources alive for the run loop's lifetime.
-    _ = pauseSignal
-    _ = rustPauseSignal
-    _ = rustResumeSignal
+    _ = pauseSignal  // keep the source alive for the run loop's lifetime
     exit(0)
 }
 
