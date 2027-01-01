@@ -45,6 +45,14 @@ elif git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         echo "Error: $TAG must tag HEAD before running release.sh." >&2
         exit 1
     fi
+    # If GitHub does not have the tag, `gh release create` makes one from the
+    # default branch, which may not be the commit that was built. The last line
+    # is the commit itself for both lightweight and annotated tags.
+    _REMOTE_COMMIT=$(git ls-remote "https://github.com/$REPO.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -1 | cut -f1)
+    if [ "$_REMOTE_COMMIT" != "$(git -C "$SCRIPT_DIR" rev-parse HEAD)" ]; then
+        echo "Error: $TAG on GitHub must point to HEAD. Push it first: git push github $TAG" >&2
+        exit 1
+    fi
 else
     echo "Warning: not a Git checkout; skipping the clean tagged commit check." >&2
 fi
@@ -108,6 +116,7 @@ else
         --repo "$REPO" \
         --title "Quoth $TAG" \
         --draft \
+        --verify-tag \
         --notes "$NOTES"
 fi
 

@@ -4,7 +4,7 @@
 
 set -e
 
-QUOTH_DATA_DIR="${QUOTH_DATA_DIR:-$QUOTH_DATA_DIR}"
+QUOTH_DATA_DIR="${QUOTH_DATA_DIR:-$HOME/.local/share/quoth}"
 QUOTH_BIN_DIR="${QUOTH_BIN_DIR:-$HOME/.local/bin}"
 export QUOTH_DATA_DIR QUOTH_BIN_DIR
 
@@ -80,7 +80,13 @@ rm -rf "$HOME/Library/Services/Speak Selection.workflow"
 step "Quick Action removed"
 
 # ── Remove config directory ───────────────────────────────────────
-rm -rf "$HOME/.config/quoth"
+# Keep the password for the code-signing identity, which this uninstaller leaves
+# in place. Without it, updates could no longer be signed to match installed apps.
+_CONFIG_DIR="$HOME/.config/quoth"
+if [ -d "$_CONFIG_DIR" ]; then
+    find "$_CONFIG_DIR" -mindepth 1 -maxdepth 1 ! -name 'signing-*-password' -exec rm -rf {} +
+    rmdir "$_CONFIG_DIR" 2>/dev/null || true
+fi
 step "Config removed"
 
 # ── Kill TTS daemon if running ───────────────────────────────────

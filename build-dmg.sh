@@ -177,7 +177,13 @@ set_plist CFBundleIdentifier string com.quoth.app
 set_plist CFBundleName string Quoth
 set_plist CFBundleDisplayName string Quoth
 set_plist CFBundleShortVersionString string "$VERSION"
-set_plist CFBundleVersion string "$VERSION"
+# The app copies its helpers again when this changes. Development builds keep
+# one version, so give each its own build number.
+BUILD_NUMBER="$VERSION"
+case "$VERSION" in
+    *-*) BUILD_NUMBER="$VERSION.$(date +%Y%m%d%H%M%S)" ;;
+esac
+set_plist CFBundleVersion string "$BUILD_NUMBER"
 set_plist LSMinimumSystemVersion string 13.0
 set_plist LSUIElement bool true
 set_plist NSHighResolutionCapable bool true

@@ -830,16 +830,20 @@ CNF
 
         ensure_signing_cert || true
         security unlock-keychain -p "$SIGN_KC_PW" "$SIGN_KEYCHAIN" 2>/dev/null || true
-        if [ -f "$APP_BUNDLE/Contents/Resources/quoth-pasteboard" ]; then
-            codesign --force --sign "$SIGN_CN" "$APP_BUNDLE/Contents/Resources/quoth-pasteboard" 2>/dev/null || true
-        fi
+        _sign_helpers() {
+            local helper
+            for helper in quoth-audio quoth-pasteboard; do
+                if [ -f "$APP_BUNDLE/Contents/Resources/$helper" ]; then
+                    codesign --force --sign "$1" "$APP_BUNDLE/Contents/Resources/$helper" 2>/dev/null || true
+                fi
+            done
+        }
+        _sign_helpers "$SIGN_CN"
         if security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIGN_CN" && \
            codesign --force --sign "$SIGN_CN" --identifier com.quoth.app "$APP_BUNDLE" 2>/dev/null; then
             step "App signed (stable identity — Accessibility persists across updates)"
         else
-            if [ -f "$APP_BUNDLE/Contents/Resources/quoth-pasteboard" ]; then
-                codesign --force --sign - "$APP_BUNDLE/Contents/Resources/quoth-pasteboard" 2>/dev/null || true
-            fi
+            _sign_helpers -
             codesign --force --sign - "$APP_BUNDLE" 2>/dev/null || true
             _cert_created=1   # ad-hoc grant won't persist → reset below
             step "App signed (ad-hoc fallback)"

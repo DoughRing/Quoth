@@ -24,7 +24,7 @@ import traceback
 # ── Paths ────────────────────────────────────────────────────────────
 
 DATA_DIR = os.path.expanduser(
-    os.environ.get("QUOTH_DATA_DIR", "~/.local/share/quoth")
+    os.environ.get("QUOTH_DATA_DIR") or "~/.local/share/quoth"
 )
 SOCKET_PATH = os.path.expanduser(
     os.environ.get("TTS_SOCK", os.path.join(DATA_DIR, "tts.sock"))

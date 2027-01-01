@@ -93,7 +93,7 @@ import stt_clean  # noqa: E402
 # ── Paths ────────────────────────────────────────────────────────────
 
 DATA_DIR = os.path.expanduser(
-    os.environ.get("QUOTH_DATA_DIR", "~/.local/share/quoth")
+    os.environ.get("QUOTH_DATA_DIR") or "~/.local/share/quoth"
 )
 SOCKET_PATH = os.path.join(DATA_DIR, "stt.sock")
 PID_FILE = os.path.join(DATA_DIR, "stt_server.pid")

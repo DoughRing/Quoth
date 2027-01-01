@@ -538,6 +538,26 @@ for _f in speak.sh tts_server.py stt_server.py stt_clean.py normalize.py install
     check "uninstall.command removes $_f" \
         "yes" "$(grep -q "rm -f.*$_f" "$SCRIPT_DIR/uninstall.command" && echo "yes" || echo "no")"
 done
+# Run everything after the confirmation in a throwaway home folder, with every
+# command that reaches outside it replaced by a stub.
+_UN_HOME=$(mktemp -d)
+mkdir -p "$_UN_HOME/stubs" "$_UN_HOME/.local/share/quoth/venv" "$_UN_HOME/.local/bin" "$_UN_HOME/.config/quoth"
+touch "$_UN_HOME/.local/bin/speak.sh" "$_UN_HOME/.config/quoth/config" "$_UN_HOME/.config/quoth/signing-test-password"
+printf '#!/bin/sh\necho Uninstall\n' > "$_UN_HOME/stubs/osascript"
+for _stub in pkill tccutil sleep; do printf '#!/bin/sh\nexit 0\n' > "$_UN_HOME/stubs/$_stub"; done
+chmod +x "$_UN_HOME/stubs/"*
+sed -e '/^[[:space:]]*#/d' -e '/Warning: could not remove/s#/Applications#the Applications folder#' \
+    -e "s#\"/Applications/#\"$_UN_HOME/Applications/#g" -e "s#/tmp/quoth_install.lock#$_UN_HOME/lock#g" \
+    "$SCRIPT_DIR/uninstall.command" > "$_UN_HOME/uninstall.sh"
+# Never run it if a real system path survived the rewrite.
+if ! grep -qE '"/Applications/|/tmp/quoth_install' "$_UN_HOME/uninstall.sh"; then
+    env -i HOME="$_UN_HOME" PATH="$_UN_HOME/stubs:/usr/bin:/bin" bash "$_UN_HOME/uninstall.sh" >/dev/null 2>&1 || true
+fi
+check "uninstall.command removes the default data folder" \
+    "no" "$([ -e "$_UN_HOME/.local/share/quoth" ] && echo yes || echo no)"
+check "uninstall.command removes settings but keeps the signing password" \
+    "signing-test-password" "$(ls "$_UN_HOME/.config/quoth" 2>/dev/null)"
+rm -rf "$_UN_HOME"
 check "uninstall.command honors QUOTH_BIN_DIR" \
     "yes" "$(grep -q 'QUOTH_BIN_DIR' "$SCRIPT_DIR/uninstall.command" && echo "yes" || echo "no")"
 check "uninstall.command honors QUOTH_DATA_DIR" \
@@ -7155,7 +7175,7 @@ section "Rust integration regressions"
 if ! $_SKIP_SECTION; then
     _TAURI_DIR="$SCRIPT_DIR/src-tauri"
     _CARGO_TESTS=()
-    for _test in preprocess_regression config_hotkey_regressions deployment updater_core config_privacy; do
+    for _test in preprocess_regression config_hotkey_regressions deployment updater_core config_privacy panel_permissions; do
         if [ -f "$_TAURI_DIR/tests/$_test.rs" ]; then
             _CARGO_TESTS+=(--test "$_test")
         else
@@ -7170,7 +7190,7 @@ if ! $_SKIP_SECTION; then
     else
         _CARGO_LOG=$(mktemp "${TMPDIR:-/tmp}/quoth_cargo_regressions_XXXXXXXXXX")
         _CARGO_STATUS=0
-        (cd "$_TAURI_DIR" && cargo test "${_CARGO_TESTS[@]}") >"$_CARGO_LOG" 2>&1 || _CARGO_STATUS=$?
+        (cd "$_TAURI_DIR" && cargo test --lib "${_CARGO_TESTS[@]}") >"$_CARGO_LOG" 2>&1 || _CARGO_STATUS=$?
         check "Rust integration regression tests pass" "0" "$_CARGO_STATUS"
         if [ "$_CARGO_STATUS" -ne 0 ]; then
             sed 's/^/        /' "$_CARGO_LOG"
