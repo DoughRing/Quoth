@@ -2,7 +2,7 @@
 name: Quoth
 home: CODE
 status: active
-updated: 2026-12-30
+updated: 2027-01-01
 summary: Rust/Tauri macOS menu-bar app for local Kokoro speech and Parakeet/Whisper dictation, with text normalization, customizable hotkeys, and on-device MLX inference.
 uses: []
 repository: git.dromey.ca/CODE/Quoth
@@ -16,7 +16,7 @@ A macOS (13+) Apple Silicon menu-bar app for reading selected text aloud and dic
 
 ## Where things are
 
-- **Rust/Tauri application:** `src-tauri/` (configuration, hotkeys, transcript state, provider and native app integration)
+- **Rust/Tauri application:** `src-tauri/src/` — `app/` has one module per feature (panel, dictation, reading, tray, updates); `tts/` has the pipeline and playback
 - **Frontend:** `frontend/`
 - **Python MLX runtime:** `tts_server.py`, `stt_server.py`, `stt_clean.py`
 - **Text processing and legacy orchestration:** `normalize.py`, `speak.sh`, `quoth-audio.swift`
@@ -29,4 +29,4 @@ A macOS (13+) Apple Silicon menu-bar app for reading selected text aloud and dic
 
 Active Rust/Tauri rewrite with native tray menus, global hotkeys, microphone/STT dictation, provider-neutral TTS, and frontend event wiring. The Swift implementation remains a behavioral reference.
 
-Next: perform manual macOS GUI, microphone, hotkey, updater, and DMG smoke tests, then cut a release. Voice Mixer remains unavailable in the Rust/Tauri frontend; playback pause currently uses the existing stop/restart path.
+Next: finish the manual checks that need real hardware (microphone, pasting into other apps, a live update), then cut a release. Features the Rust app still lacks are listed under “Not yet at parity” in `RUST_MIGRATION.md`.

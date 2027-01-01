@@ -1,15 +1,11 @@
 //! Focused tests for the provider-neutral updater core.
 
-#[allow(dead_code)]
-#[path = "../src/updater.rs"]
-mod updater;
-
-use std::path::{Path, PathBuf};
-use updater::{
-    check_for_update, parse_certificate_leaf_hash, select_dmg_asset, signing_policy_with,
+use quoth::updater::{
+    self, check_for_update, parse_certificate_leaf_hash, select_dmg_asset, signing_policy_with,
     verify_update_signature_with, CodeSign, Release, ReleaseAsset, SigningPolicy, StagedUpdate,
     ToolOutput, UpdateCheck, UpdaterError,
 };
+use std::path::{Path, PathBuf};
 
 fn asset(name: &str) -> ReleaseAsset {
     ReleaseAsset::new(name, format!("https://example.invalid/{name}"))
@@ -216,4 +212,23 @@ fn relaunch_script_handles_spaces_apostrophes_and_swap_status() {
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+#[test]
+fn a_source_build_is_never_older_than_the_latest_release() {
+    // Otherwise a fresh build would offer to replace itself with that release.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let changelog = std::fs::read_to_string(root.join("../CHANGELOG.md")).unwrap();
+    let released = changelog
+        .lines()
+        .find_map(|line| line.strip_prefix("## v"))
+        .expect("a released version in CHANGELOG.md");
+    let config = std::fs::read_to_string(root.join("tauri.conf.json")).unwrap();
+    let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+    let built = config["version"].as_str().unwrap();
+    assert_eq!(built, env!("CARGO_PKG_VERSION"));
+    assert!(
+        !updater::version_is_newer(released, built),
+        "{released} is newer than {built}"
+    );
 }

@@ -136,13 +136,15 @@ user-facing contract:
   - **Dictate…** opens the dictation panel.
   - **Model entries** select the local STT model.
   - **Language entries** select the dictation language hint.
-  - **Filler Cleanup** controls deterministic cleanup.
+  - **Deterministic Cleanup** controls filler removal.
   - **Dictation AI Cleanup** controls the optional local-LLM post-pass.
 - **Text to Speech**
   - **Provider** selects a registered TTS provider. **Kokoro (local, default)**
     remains the initial/default choice; optional local and HTTP API providers
-    are available when configured.
-  - **Voice Mixer…** configures the local Kokoro voice mix.
+    are available when configured. The Rust app reads this from `TTS_PROVIDER`
+    in the config file and has no menu item for it yet.
+  - **Voice Mixer…** configures the local Kokoro voice mix (not yet available in
+    the Rust app; see `RUST_MIGRATION.md`).
   - **Speech Speed** selects playback speed.
   - **Sentence Pause…** configures the pause between sentences.
   - **Install Local TTS…** appears when the local environment is missing.
@@ -159,7 +161,8 @@ to 2.0×** and a default of **1.0×**. It is persisted as `LOCAL_SPEED`.
 Settings take effect without reinstalling the app. Changing voice or speed
 while audio is playing respeaks from approximately the current position rather
 than restarting the entire text. Rapid changes are debounced so that clicking
-through speed options produces one respeak.
+through speed options produces one respeak. (Not yet in the Rust app, where a
+change applies from the next reading; see `RUST_MIGRATION.md`.)
 
 **Sentence Pause** is persisted as `SENTENCE_PAUSE`, defaults to 400 ms at 1×
 speed, and scales inversely with speed. For example, a 400 ms pause at 2× speed
@@ -228,11 +231,15 @@ Selectable from the model entries in the **Dictation** section (`STT_MODEL`).
 
 - **Non-activating editable panel.** The panel opens without stealing focus
   from the app the user was in, and its text box is editable before sending.
+- **Small and out of the way.** The panel opens as a strip about 400 by 125
+  points just above the Dock, grows upward only as far as its content needs, and
+  stays where it is dragged until Quoth quits.
 - **Capture and re-activate the target app before paste.** The app that was
   frontmost when dictation began is recorded, then re-activated before the
   synthesized `⌘V` paste is delivered.
 - **Stable and tentative partials.** Confirmed text is solid; tentative words
-  are dimmed. Live text is provisional until the final pass replaces it.
+  are dimmed (not yet in the Rust app). Live text is provisional until the
+  final pass replaces it.
 - **Transcript preservation.** Starting a new recording preserves the text
   already in the panel. New dictation is appended, and live partials/final
   cleanup update only the newly dictated portion. Existing transcript text and
@@ -240,7 +247,7 @@ Selectable from the model entries in the **Dictation** section (`STT_MODEL`).
 - **Buttons and keys.** Paste (`⏎`) pastes into the target app, **Copy & Close
   (`⌥⏎`)** copies the complete current transcript to the pasteboard and closes
   the panel, Clear empties it, Record/Stop controls recording, and `Esc`
-  discards/closes. `⇧⏎` inserts a newline where appropriate.
+  cancels a recording or closes the panel. `⇧⏎` inserts a newline where appropriate.
 - **Copy & Close is independent of paste delivery.** It copies the transcript
   even when the target app cannot accept a synthesized paste, including secure
   input fields, and then closes the panel.

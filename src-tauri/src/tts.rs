@@ -435,6 +435,9 @@ impl Default for KokoroConfig {
     }
 }
 
+/// Long enough to load the model, and to download it if it is missing.
+const ONESHOT_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Adapter for `tts_server.py`'s newline-delimited JSON Unix-socket protocol.
 /// If the daemon cannot be used, it falls back to the script's `--oneshot`
 /// protocol, which accepts text on stdin and writes a WAV to `--out`.
@@ -697,69 +700,30 @@ impl KokoroProvider {
     ) -> Result<TtsAudio, TtsError> {
         let output_path = temporary_audio_path("wav");
         let result = (|| -> Result<TtsAudio, TtsError> {
-            let mut child = Command::new(&self.config.python)
+            let mut command = Command::new(&self.config.python);
+            command
                 .arg(&self.config.script)
                 .arg("--oneshot")
-                .arg("--voice")
-                .arg(voice)
-                .arg("--speed")
-                .arg(speed)
-                .arg("--lang_code")
-                .arg(lang_code)
+                .args(["--voice", voice])
+                .args(["--speed", speed])
+                .args(["--lang_code", lang_code])
                 .arg("--out")
-                .arg(&output_path)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()?;
-
-            // Drain stdin/stderr on their own threads while polling the child.
-            // This keeps a large request or a verbose failure from filling a
-            // pipe and makes cancellation able to kill and reap the process.
-            let text = request.text.clone();
-            let stdin = child.stdin.take();
-            let writer = std::thread::spawn(move || {
-                if let Some(mut stdin) = stdin {
-                    let _ = stdin.write_all(text.as_bytes());
-                }
-            });
-            let stderr = child.stderr.take();
-            let reader = std::thread::spawn(move || {
-                let mut bytes = Vec::new();
-                if let Some(mut stderr) = stderr {
-                    let _ = stderr.read_to_end(&mut bytes);
-                }
-                bytes
-            });
-
-            let status_result = loop {
-                if cancel.is_cancelled() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(TtsError::Cancelled);
-                }
-                match child.try_wait() {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                    Err(error) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break Err(TtsError::Io(error));
-                    }
-                }
-            };
-            let _ = writer.join();
-            let stderr = reader.join().unwrap_or_default();
-            let status = status_result?;
+                .arg(&output_path);
+            let output = crate::process::run(
+                &mut command,
+                request.text.as_bytes(),
+                ONESHOT_TIMEOUT,
+                || cancel.is_cancelled(),
+            );
             cancel.check()?;
-            if !status.success() {
-                let detail = String::from_utf8_lossy(&stderr).trim().to_owned();
-                let message = if detail.is_empty() {
-                    format!("tts_server.py --oneshot exited with {status}")
+            let output = output?;
+            if !output.status.success() {
+                let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                return Err(TtsError::Provider(if detail.is_empty() {
+                    format!("tts_server.py --oneshot exited with {}", output.status)
                 } else {
                     detail
-                };
-                return Err(TtsError::Provider(message));
+                }));
             }
             let bytes = fs::read(&output_path)?;
             if bytes.is_empty() {

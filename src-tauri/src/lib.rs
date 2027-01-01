@@ -6,6 +6,7 @@ pub mod hotkey_tap;
 pub mod hotkeys;
 pub mod microphone;
 pub mod preprocess;
+mod process;
 pub mod transcript;
 pub mod tts;
 pub mod updater;

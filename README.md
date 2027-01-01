@@ -51,7 +51,7 @@ Once installed, the **waveform icon** appears in your menu bar. On first launch 
 - **Press `⌥Space`** while audio is playing → pause; press again → resume (no need to reselect the text; customize with **Hotkeys…**)
 - **Hold `⌥⇧'`** (the default; customize it with **Hotkeys…**) → talk, release → stop; the dictation panel opens (or click the menu bar icon → **Dictate…** in the **Dictation** section)
 
-The waveform icon pulses while audio is being generated and played, and switches to a **pause** glyph while paused, so you always know its state. Open the menu bar dropdown to see an approximate **progress percentage** for the current reading. (`⌥Space` only intercepts the key while audio is playing or paused, so it still types a non-breaking space at all other times.)
+The waveform icon switches to a **pause** symbol while reading is paused. (`⌥Space` only intercepts the key while audio is playing or paused, so it still types a non-breaking space at all other times.)
 
 Text copied from PDFs, LaTeX documents, and Markdown files is automatically cleaned up before reading -- math equations, SI units, Greek letters, citations, and formatting artifacts are converted to natural spoken language.
 
@@ -65,12 +65,12 @@ Click the **waveform icon** in the menu bar. The menu is organized into grouped 
 
 | Setting | Options |
 |---------|---------|
-| **Provider** | **Kokoro (local, default)** plus optional local and HTTP API providers. HTTP API providers may require network access and securely stored credentials. |
-| **Voice Mixer…** | Blend the 12 curated English voices (American and British) with one slider each. *Preview* hears the current mix; *Save* applies it. Drag a single voice to 100% for a pure voice, or mix several (e.g. 70% Eric · 30% Heart). |
+| **Provider** | **Kokoro (local, default)**. An optional HTTP API provider can be chosen with `TTS_PROVIDER` in the [config file](#config-file); it may need network access and a securely stored credential. |
+| **Voice Mixer…** | Not available in this version yet. Set a voice or a blend with `LOCAL_VOICE` in the [config file](#config-file); see [Kokoro voices](#kokoro-voices). |
 | **Speech Speed** | 0.5× to 2× |
 | **Sentence Pause** | Milliseconds of silence between sentences (default 400ms). Scales inversely with speed -- at 2× speed, a 400ms pause becomes 200ms. Click the menu item and type any value; set to 0 for no pause. |
 
-Settings take effect immediately — no restart needed.
+Changes apply from the next reading — no restart needed.
 
 ### Dictation settings
 
@@ -87,8 +87,8 @@ Settings take effect immediately — no restart needed.
 Quoth also does speech-to-text, entirely on your Mac after the one-time model downloads.
 
 - **Open the dictation panel** from the menu bar icon → **Dictate…** in the **Dictation** section, or **hold `⌥⇧'`** to talk and release to stop. The shortcut can be changed in **Hotkeys…**.
-- The panel is a **non-activating editable text box**: words appear live as you speak — confirmed text solid, tentative words dimmed — and you can edit the transcript before sending it. Existing text is preserved, and new dictation is appended rather than replacing what is already there. Live text is provisional until the final pass replaces the newly dictated portion.
-- **Buttons:** **Paste (⏎)** pastes into the app you were in before opening the panel, **Copy & Close (⌥⏎)** copies the transcript and closes the panel, **Clear** empties it, **Record/Stop** starts and stops recording, and **Esc** discards the transcript and closes the panel.
+- The panel is a **small strip just above the Dock**. Drag it by its top edge to move it; it grows upward as the text gets longer. It is a **non-activating editable text box**: it takes your typing while the app you are working in stays in front. Words appear live as you speak, and you can edit the transcript before sending it. Existing text is preserved, and new dictation is appended rather than replacing what is already there. Live text is provisional until the final pass replaces the newly dictated portion.
+- **Buttons:** **Paste (⏎)** pastes into the app you were in before opening the panel, **Copy & Close (⌥⏎)** copies the transcript and closes the panel, **Clear** empties it, **Record/Stop** starts and stops recording, and **Esc** cancels a recording or, if nothing is recording, closes the panel. Closing the panel stops the microphone and keeps the text that was already there.
 - **Paste safety:** Paste uses a pasteboard promise plus a read receipt and restores your previous clipboard after the target app reads it. If the target app never reads it, the transcript stays on the clipboard and the panel tells you so.
 - **Cleanup:** deterministic filler removal (um/uh, stutters, false starts, repeated words) is on by default. Optional **Dictation AI Cleanup** runs a local LLM post-pass with a faithfulness guard that falls back to the deterministic/raw transcript if the model changes content.
 - **Models:** transcription uses mlx-audio STT models — Parakeet TDT 0.6B v3 is the default (quality-first), with Whisper large-v3 / large-v3-turbo (multilingual) and Parakeet v2 (English) selectable from the model entries in the **Dictation** section. Models download on demand the first time they are used; those are one-time network operations.
@@ -111,7 +111,7 @@ Quoth also does speech-to-text, entirely on your Mac after the one-time model do
 | Emma | British, warm |
 | George | British, deep |
 
-Open **Voice Mixer…** in the **Text to Speech** section to blend any of these: each voice gets a 0–100% slider, and Quoth speaks a normalized weighted sum of their style packs. A single voice at 100% is saved as a plain preset, so nothing changes if you don't open the mixer.
+To change the voice, set `LOCAL_VOICE` in the [config file](#config-file). It applies from the next reading. Use one voice (`LOCAL_VOICE="am_eric"`) or a weighted blend (`LOCAL_VOICE="am_eric:0.70,af_heart:0.30"`). The **Voice Mixer…** window for doing this with sliders is not available in this version yet.
 
 ## Uninstall
 
@@ -133,7 +133,7 @@ Open **Voice Mixer…** in the **Text to Speech** section to blend any of these:
 
 | Symptom | Fix |
 |---------|-----|
-| `⌥⇧/` does nothing | Grant Accessibility permission when prompted, or check System Settings → Privacy & Security → Accessibility |
+| `⌥⇧/` does nothing | Grant Accessibility permission when prompted, or check System Settings → Privacy & Security → Accessibility. Hotkeys start working within a second of access being granted |
 | Waveform icon not in menu bar | Open **Quoth** from your Applications folder (or Launchpad). If it still doesn't appear, re-download the DMG and replace the app |
 | Local TTS won't start | Install it from the menu bar icon → **Install Local TTS…** in the **Text to Speech** section. Quoth sets up a Python environment automatically (downloading a standalone Python if none is found). If it fails, check `~/.local/share/quoth/tts.log` |
 | Local TTS is slow | Check `~/.local/share/quoth/tts.log` for errors. The TTS daemon keeps the model loaded and warmed up in memory so requests are near-instant |

@@ -35,6 +35,18 @@ Before release, demonstrate parity for:
 - **Application behavior:** customizable hotkeys, install/local-environment
   flow, helper deployment, update menu, and existing uninstall behavior.
 
+### Not yet at parity
+
+The Rust app does not have these Swift features yet:
+
+- the **Voice Mixer** window (`LOCAL_VOICE` in the config file still accepts a
+  voice or a blend);
+- the pulsing menu-bar icon and the reading progress percentage;
+- respeaking from the current position when the voice or speed changes (changes
+  apply from the next reading);
+- dimming tentative words in live dictation;
+- a **Provider** menu item (set `TTS_PROVIDER` in the config file instead).
+
 ## Configuration compatibility
 
 Keep `~/.config/quoth/config` and the `KEY="value"` format readable and writable.

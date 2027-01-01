@@ -1,10 +1,14 @@
 use crate::config::{helper_path, venv_python};
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
+
+/// Cleaning takes well under a second. This only stops text that sends the
+/// helper into a loop from running forever; it is then read uncleaned.
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Error)]
 pub enum PreprocessError {
@@ -113,9 +117,6 @@ impl PythonNormalizer {
         let mut command = Command::new(&self.python);
         command
             .arg(&self.script)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             // Do not inherit an ASCII or otherwise incompatible stdio
             // encoding from the launching shell.
             .env("PYTHONIOENCODING", "utf-8")
@@ -123,16 +124,7 @@ impl PythonNormalizer {
         if frontend_only {
             command.arg("--frontend-only");
         }
-        let mut child = command.spawn()?;
-        let write_result = match child.stdin.take() {
-            Some(mut stdin) => stdin.write_all(text.as_bytes()),
-            None => Ok(()),
-        };
-        // A child can close stdin early (for example, when it rejects an
-        // argument).  Reap it before returning the write error so the caller
-        // can inspect the failure and use the full-Python fallback.
-        let output = child.wait_with_output()?;
-        write_result?;
+        let output = crate::process::run(&mut command, text.as_bytes(), TIMEOUT, || false)?;
         Ok(output)
     }
 
@@ -163,13 +155,7 @@ impl PreprocessStage for PythonNormalizer {
         if !self.supports_frontend_only() {
             return self.run_full_python(text);
         }
-        let output = match self.run_with_input(text, true) {
-            Ok(output) => output,
-            // In particular, a large write can fail with BrokenPipe after an
-            // older helper rejects --frontend-only.  The child has already
-            // been reaped, so retry with the full backend.
-            Err(_) => return self.run_full_python(text),
-        };
+        let output = self.run_with_input(text, true)?;
         if !output.status.success() && looks_like_unknown_argument(&output.stderr) {
             // Older helpers may reject the new flag. Their full backend is a
             // safe fallback, but the pipeline must not normalize it again.

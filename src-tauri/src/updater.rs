@@ -350,7 +350,7 @@ fn parse_designated_requirement(output: &str) -> Option<String> {
     })
 }
 
-pub(crate) fn parse_certificate_leaf_hash(requirement: &str) -> Option<String> {
+pub fn parse_certificate_leaf_hash(requirement: &str) -> Option<String> {
     let leaf = requirement.find("certificate leaf")?;
     let tail = &requirement[leaf..];
     // codesign emits both `certificate leaf[h] <H"…">` and
@@ -728,15 +728,7 @@ impl StagedUpdate {
     }
 }
 
-/// Default update workspace, using the same neutral data-directory override as
-/// the rest of the app. No developer-specific absolute path is embedded here.
+/// Default update workspace, inside the app's data directory.
 pub fn default_update_work_dir() -> PathBuf {
-    if let Some(data_dir) = env::var_os("QUOTH_DATA_DIR") {
-        return PathBuf::from(data_dir).join(".update");
-    }
-    let home = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".local/share/quoth/.update")
+    crate::config::data_dir().join(".update")
 }

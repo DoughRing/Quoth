@@ -15,6 +15,8 @@ import { invoke } from "@tauri-apps/api/core";
 // dictation_set_text({ text }) -> synchronized editable transcript
 // copy_and_close({ text }) -> optional { message }
 // paste_text({ text }) -> optional { message }
+// dismiss_panel() -> cancels any recording and hides the panel
+// resize_panel({ height }) -> fits the native window to its content
 // A stop `text` value is the complete preserved-plus-final transcript; a clean
 // `text` value is the cleaned transcript. Start receives the current transcript
 // so the backend can preserve it across a recording.
@@ -102,6 +104,12 @@ const tauriBackend = {
   async paste(text) {
     return asResult(await invoke("paste_text", { text }));
   },
+  async dismiss() {
+    await invoke("dismiss_panel");
+  },
+  async resizePanel(height) {
+    await invoke("resize_panel", { height });
+  },
 };
 
 // Keep `npm run dev` useful without a Rust process. This is not a fake STT engine.
@@ -154,6 +162,8 @@ const previewBackend = {
     await writeClipboard(text);
     return { message: "Transcript copied for paste in browser preview." };
   },
+  async dismiss() {},
+  async resizePanel() {},
 };
 
 async function writeClipboard(text) {

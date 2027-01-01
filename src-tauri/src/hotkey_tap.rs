@@ -1,8 +1,12 @@
 //! macOS global keyboard event tap.
 //!
 //! The tap runs its own CoreFoundation run loop on a dedicated thread. The
-//! callback only decodes the event and asks `app.rs` to schedule work; model
+//! callback only decodes the event and asks `app` to schedule work; model
 //! loading, clipboard access, and final transcription never block the tap.
+//!
+//! macOS refuses the tap until the user grants Accessibility access, so the
+//! thread asks once and then waits. Hotkeys start working as soon as access is
+//! granted, without restarting Quoth.
 
 use crate::hotkeys::Modifiers;
 use tauri::{AppHandle, Wry};
@@ -28,9 +32,13 @@ fn native_start(app: AppHandle<Wry>) -> Result<(), String> {
                 tap: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
                 app,
             };
-            if let Err(error) = run_tap(&mut context) {
-                use tauri::Emitter;
-                let _ = context.app.emit("hotkey_error", error);
+            native::wait_for_accessibility();
+            loop {
+                match native::run(&mut context) {
+                    Ok(()) => break,
+                    Err(error) => eprintln!("quoth: {error} Trying again."),
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
             }
         })
         .map_err(|error| format!("could not start global hotkeys: {error}"))?;
@@ -82,6 +90,12 @@ mod native {
         fn CGEventGetFlags(event: EventRef) -> u64;
     }
 
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         fn CFMachPortCreateRunLoopSource(
@@ -95,6 +109,28 @@ mod native {
         fn CFMachPortInvalidate(port: TapRef);
         fn CFRelease(object: *const c_void);
         static kCFRunLoopCommonModes: *const c_void;
+    }
+
+    /// Ask for Accessibility access if needed, then wait until it is granted.
+    pub fn wait_for_accessibility() {
+        use objc2_foundation::{NSDictionary, NSNumber, NSString};
+
+        // SAFETY: takes no arguments and has no preconditions.
+        if unsafe { AXIsProcessTrusted() } {
+            return;
+        }
+        // The value of kAXTrustedCheckOptionPrompt, which shows macOS's own
+        // request with a button that opens the right settings page.
+        let prompt = NSString::from_str("AXTrustedCheckOptionPrompt");
+        let options = NSDictionary::from_slices(&[&*prompt], &[&*NSNumber::new_bool(true)]);
+        let options: *const NSDictionary<NSString, NSNumber> = &*options;
+        // SAFETY: NSDictionary is toll-free bridged to CFDictionary, and it
+        // outlives the call.
+        unsafe { AXIsProcessTrustedWithOptions(options.cast()) };
+        // SAFETY: as above.
+        while !unsafe { AXIsProcessTrusted() } {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
     }
 
     pub fn run(context: &mut TapContext) -> Result<(), String> {
@@ -113,10 +149,7 @@ mod native {
             )
         };
         if tap.is_null() {
-            return Err(
-                "Could not install global hotkeys. Enable Accessibility for Quoth in System Settings."
-                    .into(),
-            );
+            return Err("Could not install global hotkeys.".into());
         }
         context.tap.store(tap, Ordering::Release);
 
@@ -195,9 +228,4 @@ mod native {
 struct TapContext {
     tap: std::sync::atomic::AtomicPtr<core::ffi::c_void>,
     app: AppHandle<Wry>,
-}
-
-#[cfg(target_os = "macos")]
-fn run_tap(context: &mut TapContext) -> Result<(), String> {
-    native::run(context)
 }

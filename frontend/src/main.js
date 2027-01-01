@@ -14,7 +14,6 @@ const ui = {
   status: byId("status"),
   statusIndicator: byId("status-indicator"),
   timer: byId("recording-timer"),
-  characterCount: byId("character-count"),
   record: byId("record-button"),
   recordLabel: byId("record-label"),
   clean: byId("clean-button"),
@@ -25,7 +24,6 @@ const ui = {
   settings: byId("settings-button"),
   settingsDialog: byId("settings-dialog"),
   settingsForm: byId("settings-form"),
-  settingsClose: byId("settings-close-button"),
   settingsCancel: byId("settings-cancel-button"),
   settingsSave: byId("settings-save-button"),
   settingsStatus: byId("settings-status"),
@@ -35,7 +33,6 @@ const ui = {
   hotkey: byId("setting-hotkey"),
   hotkeysDialog: byId("hotkeys-dialog"),
   hotkeysForm: byId("hotkeys-form"),
-  hotkeysClose: byId("hotkeys-close-button"),
   hotkeysCancel: byId("hotkeys-cancel-button"),
   hotkeysSave: byId("hotkeys-save-button"),
   hotkeysStatus: byId("hotkeys-status"),
@@ -45,7 +42,7 @@ const ui = {
 };
 
 const DEFAULT_HOTKEYS = Object.freeze({
-  speak: "control+option+shift+/",
+  speak: "option+shift+/",
   pause: "option+space",
   dictate: DEFAULT_SETTINGS.hotkey,
 });
@@ -88,6 +85,8 @@ function acceptTerminalGeneration(generation) {
 
 function setStatus(message, tone = "neutral") {
   ui.status.textContent = message;
+  // The strip shows one line; the tooltip has the rest of a long message.
+  ui.status.title = message;
   ui.status.dataset.tone = tone;
   ui.statusIndicator.dataset.tone = tone;
   ui.status.setAttribute("aria-live", tone === "error" ? "assertive" : "polite");
@@ -98,14 +97,26 @@ function setSettingsStatus(message, tone = "neutral") {
   ui.settingsStatus.dataset.tone = tone;
 }
 
-function updateTranscriptMeta() {
-  const length = ui.transcript.value.length;
-  ui.characterCount.textContent = `${length} character${length === 1 ? "" : "s"}`;
+// Two lines when empty, growing with the text until it starts to scroll.
+function fitTranscript() {
+  const chrome = 14;
+  const line = 19;
+  ui.transcript.style.height = "0";
+  const height = Math.min(Math.max(ui.transcript.scrollHeight + 2, 2 * line + chrome), 8 * line + chrome);
+  ui.transcript.style.height = `${height}px`;
+}
+
+// Keep the native window exactly as tall as what it shows.
+function fitWindow() {
+  const editor = [ui.settingsForm, ui.hotkeysForm].find((form) => form.offsetHeight > 0);
+  void backend.resizePanel((editor || ui.panel).offsetHeight).catch(() => {});
 }
 
 function setTranscript(value) {
   ui.transcript.value = value;
-  updateTranscriptMeta();
+  fitTranscript();
+  // Follow the words as they arrive.
+  ui.transcript.scrollTop = ui.transcript.scrollHeight;
   // Backend initialization and event delivery can populate the editor without
   // a DOM input event.  Refresh the action buttons in that path as well.
   updateControls();
@@ -139,6 +150,7 @@ function updateControls() {
   ui.copy.disabled = busy || recording || !hasText;
   ui.clear.disabled = busy || recording || ui.transcript.value.length === 0;
   ui.cancel.disabled = busy || !recording;
+  ui.cancel.hidden = !recording;
   ui.settings.disabled = busy || recording;
   // Live STT events replace the provisional segment; keep the preserved text
   // stable while a recording is active. The panel becomes editable on stop.
@@ -308,9 +320,8 @@ async function copyAndClose() {
   try {
     await transcriptSync;
     const result = await backend.copyAndClose(ui.transcript.value);
-    setStatus(result.message || "Copied and closed.", "success");
-    // The Rust copy_and_close command owns closing the Tauri panel.
-    if (!isTauri) window.close();
+    // In the app, copy_and_close also hides the panel.
+    setStatus(result.message || "Copied to the clipboard.", "success");
   } catch (error) {
     setStatus(`Could not copy transcript: ${errorMessage(error)}`, "error");
   } finally {
@@ -365,6 +376,11 @@ function setSelectValue(select, value) {
   select.value = value;
 }
 
+// The panel takes the keyboard when it opens, so put the cursor in the text.
+function focusTranscript() {
+  if (!ui.settingsDialog.open && !ui.hotkeysDialog.open) ui.transcript.focus();
+}
+
 function populateSettings() {
   setSelectValue(ui.model, settings.model);
   setSelectValue(ui.language, settings.language);
@@ -381,8 +397,13 @@ function readSettings() {
   };
 }
 
+function hotkeySymbols(hotkey) {
+  const symbols = { control: "⌃", ctrl: "⌃", option: "⌥", alt: "⌥", shift: "⇧", command: "⌘", cmd: "⌘", space: "Space" };
+  return hotkey.split("+").map((part) => symbols[part.trim().toLowerCase()] || part.trim().toUpperCase()).join("");
+}
+
 function updatePlaceholder() {
-  ui.transcript.placeholder = `Hold ${settings.hotkey} or select Record to begin…`;
+  ui.transcript.placeholder = `Hold ${hotkeySymbols(settings.hotkey)} to talk, or press Record`;
 }
 
 function openSettings() {
@@ -485,13 +506,11 @@ function bindEvents() {
   ui.clear.addEventListener("click", () => void clearTranscript());
   ui.cancel.addEventListener("click", () => void cancelRecording());
   ui.settings.addEventListener("click", openSettings);
-  ui.settingsClose.addEventListener("click", closeSettings);
   ui.settingsCancel.addEventListener("click", closeSettings);
   ui.settingsForm.addEventListener("submit", (event) => void saveSettings(event));
   ui.settingsDialog.addEventListener("click", (event) => {
     if (event.target === ui.settingsDialog) closeSettings();
   });
-  ui.hotkeysClose.addEventListener("click", closeHotkeysEditor);
   ui.hotkeysCancel.addEventListener("click", closeHotkeysEditor);
   ui.hotkeysForm.addEventListener("submit", (event) => void saveHotkeys(event));
   ui.hotkeysDialog.addEventListener("click", (event) => {
@@ -503,7 +522,7 @@ function bindEvents() {
 
   ui.transcript.addEventListener("input", () => {
     transcriptEditVersion += 1;
-    updateTranscriptMeta();
+    fitTranscript();
     updateControls();
     void queueTranscriptSync().catch((error) => {
       if (!recording && !busy) {
@@ -524,11 +543,13 @@ function bindEvents() {
     }
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && recording && !busy && !ui.settingsDialog.open) {
-      event.preventDefault();
-      void cancelRecording();
-    }
+    // An open dialog handles Escape itself.
+    if (event.key !== "Escape" || busy || ui.settingsDialog.open || ui.hotkeysDialog.open) return;
+    event.preventDefault();
+    if (recording) void cancelRecording();
+    else void backend.dismiss().catch((error) => setStatus(`Could not close the panel: ${errorMessage(error)}`, "error"));
   });
+  window.addEventListener("focus", focusTranscript);
 }
 
 function startHotkeyFromFrontend(request) {
@@ -557,6 +578,12 @@ async function bindTauriEvents() {
       // The event was delivered; remove the initialization fallback copy.
       void backend.takeHotkeysRequest().catch(() => {});
     });
+    // Hiding the panel must not leave an editor open behind it: the global
+    // hotkeys are live again, and would fire while typing into it.
+    await listen("panel_dismissed", () => {
+      closeSettings();
+      if (ui.hotkeysDialog.open) closeHotkeysEditor();
+    });
     await listen("dictation_hotkey_requested", (event) => {
       const request = event.payload && event.payload.request;
       startHotkeyFromFrontend(request);
@@ -572,10 +599,7 @@ async function bindTauriEvents() {
       const data = event.payload;
       const generation = generationOf(data);
       if (!acceptTerminalGeneration(generation)) return;
-      const transcript = data && typeof data.transcript === "string"
-        ? data.transcript
-        : data && typeof data.text === "string" ? data.text : null;
-      if (transcript !== null) setTranscript(transcript);
+      if (typeof data.transcript === "string") setTranscript(data.transcript);
       recording = false;
       stopTimer();
       setStatus(data.message || "Transcription complete.", /No speech detected/.test(data.message || "") ? "neutral" : "success");
@@ -640,8 +664,12 @@ async function initialize() {
     }
   }
   updatePlaceholder();
-  updateTranscriptMeta();
+  fitTranscript();
   updateControls();
+  const observer = new ResizeObserver(fitWindow);
+  [ui.panel, ui.settingsForm, ui.hotkeysForm].forEach((element) => observer.observe(element));
+  // The first focus event arrives before this page has loaded.
+  focusTranscript();
   setStatus(isTauri ? "Ready to dictate." : "Browser preview · connect the Rust backend for dictation.");
 
   void (async () => {

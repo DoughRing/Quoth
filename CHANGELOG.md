@@ -10,7 +10,7 @@
 - **Menu bar and dictation UX** — grouped **Dictation** and **Text to Speech** sections, **Speech Speed**, and customizable **Hotkeys…** settings. Dictation preserves existing panel text and appends new dictation; **Copy & Close** copies the transcript and closes the panel.
 - **Dictation (speech-to-text)** — local, on-device dictation alongside read-aloud.
   - Open the dictation panel from the menu bar icon (**Dictate…** in the **Dictation** section) or **hold `⌥⇧'`** to talk and release to stop. Read-aloud stays on `⌥⇧/` and pause on `⌥Space` by default; all three shortcuts can be customized with **Hotkeys…**.
-  - **Non-activating editable panel:** words appear live as you speak (confirmed text solid, tentative words dimmed), and you can edit before sending. Existing text is preserved and new dictation is appended instead of replacing it. Buttons: **Paste (⏎)** pastes into the app you were in, **Copy & Close (⌥⏎)** copies the transcript and closes the panel, **Clear**, **Record/Stop**; **Esc** discards. Live text is provisional until the final pass replaces the newly dictated portion.
+  - **Non-activating editable panel:** words appear live as you speak, and you can edit before sending. Existing text is preserved and new dictation is appended instead of replacing it. Buttons: **Paste (⏎)** pastes into the app you were in, **Copy & Close (⌥⏎)** copies the transcript and closes the panel, **Clear**, **Record/Stop**; **Esc** cancels a recording or closes the panel. Live text is provisional until the final pass replaces the newly dictated portion.
   - **Paste safety:** Paste uses a pasteboard promise plus a read receipt and restores the previous clipboard after the target app reads it; if the transcript goes unread it stays on the clipboard and the panel says so.
   - **Cleanup:** deterministic filler removal (um/uh, stutters, false starts, repeated words) is on by default. Optional **Dictation AI Cleanup** runs a local LLM post-pass — removes fillers and self-corrections, fixes punctuation/casing, preserves meaning/numbers/names, and supports a vocabulary list — with a faithfulness guard that falls back to the deterministic/raw transcript if the model changes content. Default cleanup model: `mlx-community/gemma-3-12b-it-qat-4bit` (the December 2026 cleanup benchmark winner, 10/10 with the tuned prompt; see `tests/cleanup_bench_report.md`). **Dictation AI Cleanup** is the only LLM cleanup pass in the app.
   - **Local-only transcription** via mlx-audio STT models: **Parakeet TDT 0.6B v3** is the default (quality-first), with **Whisper large-v3 / large-v3-turbo** (multilingual) and **Parakeet v2** (English) selectable from the model entries in the **Dictation** section. Models download on demand the first time they are used; these are one-time network operations.
@@ -35,7 +35,23 @@
 
 - **Native dictation integration hardening** — the Rust/Tauri panel now has a real **Hotkeys…** editor for all three global shortcuts, generation-safe hotkey starts with synchronized editor text, native pasteboard snapshot/read-receipt restoration, automatic Dictation AI Cleanup with the configured cleanup model, and consistent `QUOTH_DATA_DIR` / `TTS_SOCK` handling. Tray refreshes and checkmark updates are serialized to prevent stale menu state.
 
-- **Pause/resume preserves playback position without stutter.** The Rust app keeps the original synthesis request and uses the deployed `AVAudioPlayer` queue helper when available, so Resume continues at the saved audio position instead of copying the selection, synthesizing again, or relying on `afplay` process suspension. The existing `afplay` path remains a fallback for development bundles without the helper.
+- **The dictation panel works as documented.** In earlier Rust builds the panel could not take typing, never showed live words, ignored **Hotkeys…** while it was open, and quit Quoth when it closed (including with **Copy & Close**). It now accepts typing while your app stays in front, updates live, and hides instead of quitting. Closing it always stops the microphone.
+
+- **The dictation panel is small.** It opens as a 400-point strip just above the Dock instead of a 560 × 680 window, grows upward with the text, and can be dragged anywhere. Less-used actions are icons with tooltips. Launching Quoth no longer takes focus from the app you are in.
+
+- **Problems are shown instead of hidden.** Failures in reading, installing, updating, and saving settings had nowhere to appear while the panel was closed. They now open a short message. Refused microphone access is explained rather than reported as “No speech detected”, and a muted Mac offers to unmute before reading.
+
+- **Hotkeys start without a restart.** Quoth asks for Accessibility access on first launch and enables its hotkeys as soon as it is granted.
+
+- **Sentence Pause… saves your value**, accented and non-Latin text is read and copied correctly again, and **Check Automatically** is back in the menu. A choice made in the Swift app is kept.
+
+- **Quitting stops everything.** Quitting while paused no longer leaves an audio process behind.
+
+- **Editing the config file while Quoth runs is safe.** Changing a setting in the app no longer overwrites edits made by hand or makes environment overrides permanent.
+
+- **Uninstall and source installs.** `uninstall.command` now removes the local speech environment (it previously reported doing so without doing it) and keeps the code-signing password, which is still needed for the signing identity it leaves in place. A source build no longer offers to replace itself with an older release.
+
+- **Pause/resume preserves playback position without stutter.** The Rust app keeps the original request and uses the deployed `AVAudioPlayer` queue helper, so Resume continues at the saved position instead of copying the selection or synthesizing again. `afplay` remains a fallback when the helper is missing. The menu-bar icon shows a pause symbol while paused.
 
 - **Cold-start local TTS no longer runs Kokoro unpatched.** When the TTS daemon was unavailable, `speak.sh` fell back to `python -m mlx_audio.tts.generate`, which bypassed both of the daemon's Kokoro patches. On that path the iSTFTNet `SineGen` crash was live again (and because only a *first*-sentence failure raises a dialog, every later sentence was dropped in silence), and **Voice Mixer blend specs failed outright** — mlx-audio tried to load a voice file literally named `am_eric:0.6.safetensors`. The fallback now goes through a new `tts_server.py --oneshot` mode, so it applies exactly the same patches as the daemon.
 

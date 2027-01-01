@@ -79,10 +79,37 @@ fn start_native(sender: Sender<CaptureEvent>) -> Result<Microphone, String> {
     Ok(Microphone { _stream: stream })
 }
 
+/// Whether the user has refused microphone access. macOS would otherwise hand
+/// over silence, which looks like a recording with no speech in it.
+#[cfg(target_os = "macos")]
+fn access_refused() -> bool {
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSString;
+
+    #[link(name = "AVFoundation", kind = "framework")]
+    extern "C" {}
+    const RESTRICTED: isize = 1;
+    const DENIED: isize = 2;
+
+    // The value of AVMediaTypeAudio.
+    let audio = NSString::from_str("soun");
+    // SAFETY: the class is linked above, and the method takes one NSString and
+    // returns an NSInteger enum.
+    let status: isize =
+        unsafe { msg_send![class!(AVCaptureDevice), authorizationStatusForMediaType: &*audio] };
+    matches!(status, RESTRICTED | DENIED)
+}
+
+/// Check the input device. The first time, macOS asks for microphone access
+/// here and this waits for the answer, so never call it on the main thread.
 #[cfg(target_os = "macos")]
 fn check_available_native() -> Result<(), String> {
     use cpal::traits::{DeviceTrait, HostTrait};
 
+    const REFUSED: &str = "Quoth can’t use the microphone. Allow it in System Settings → Privacy & Security → Microphone.";
+    if access_refused() {
+        return Err(REFUSED.into());
+    }
     let host = cpal::default_host();
     let device = host
         .default_input_device()
@@ -98,6 +125,10 @@ fn check_available_native() -> Result<(), String> {
             "The microphone input format is not supported: {}",
             supported.sample_format()
         ));
+    }
+    // The answer may just have been no.
+    if access_refused() {
+        return Err(REFUSED.into());
     }
     Ok(())
 }

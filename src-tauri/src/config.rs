@@ -285,6 +285,29 @@ impl Config {
         }
     }
 
+    /// Load only what is in the standard file, as the starting point for a
+    /// change that will be saved. Environment overrides are left out so they
+    /// are never written to disk, and an unreadable file is an error so it is
+    /// never replaced with defaults.
+    pub fn load_saved() -> Result<Self, ConfigError> {
+        Self::load_saved_from(default_config_path())
+    }
+
+    fn load_saved_from(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let mut config = Self::default();
+        match fs::read_to_string(path) {
+            Ok(input) => config.apply_file(&input),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        // Like `load`, so that conflicting shortcuts in the file can still be
+        // repaired from the Hotkeys editor.
+        if config.hotkeys.validate().is_err() {
+            config.hotkeys = HotkeyConfig::default();
+        }
+        Ok(config)
+    }
+
     /// Fallible form of `load` for callers that want to report I/O errors.
     pub fn try_load() -> Result<Self, ConfigError> {
         Self::load_from_impl(default_config_path(), env::vars(), false)
@@ -767,24 +790,26 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// A path from the environment. Like the installer's `${NAME:-default}`, an
+/// empty value means unset rather than the current directory.
+fn path_override(name: &str) -> Option<PathBuf> {
+    env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Shared Python/MLX data directory. The override is useful for portable
 /// installations and isolated tests; normal launches use the legacy path.
 pub fn data_dir() -> PathBuf {
-    env::var_os("QUOTH_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".local/share/quoth"))
+    path_override("QUOTH_DATA_DIR").unwrap_or_else(|| home_dir().join(".local/share/quoth"))
 }
 
 pub fn bin_dir() -> PathBuf {
-    env::var_os("QUOTH_BIN_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".local/bin"))
+    path_override("QUOTH_BIN_DIR").unwrap_or_else(|| home_dir().join(".local/bin"))
 }
 
 pub fn venv_python() -> PathBuf {
-    env::var_os("VENV_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| data_dir().join("venv/bin/python3"))
+    path_override("VENV_PYTHON").unwrap_or_else(|| data_dir().join("venv/bin/python3"))
 }
 
 /// Whether the shared local TTS environment is actually installed. Checking
@@ -1178,5 +1203,23 @@ mod tests {
         assert!(!local_tts_installed_at(
             &directory.path().join("missing-python")
         ));
+    }
+
+    #[test]
+    fn a_change_starts_from_the_file_and_never_from_an_unreadable_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config");
+        assert_eq!(Config::load_saved_from(&path).unwrap(), Config::default());
+
+        std::fs::write(&path, "LOCAL_VOICE=\"am_eric\"\nFUTURE=\"kept\"\n").unwrap();
+        let saved = Config::load_saved_from(&path).unwrap();
+        assert_eq!(saved.local_voice, "am_eric");
+        assert_eq!(
+            saved.extra().get("FUTURE").map(String::as_str),
+            Some("kept")
+        );
+
+        // A directory in place of the file stands in for any read failure.
+        assert!(Config::load_saved_from(directory.path()).is_err());
     }
 }

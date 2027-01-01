@@ -180,9 +180,14 @@ fn bundle_version(resources_dir: &Path) -> Option<String> {
     // development bundles and other platforms without an Info.plist.
     let info_plist = resources_dir.parent()?.join("Info.plist");
     let contents = fs::read_to_string(info_plist).ok()?;
-    let after_key = contents.split_once("<key>CFBundleVersion</key>")?.1;
-    let after_string = after_key.split_once("<string>")?.1;
-    let (value, _) = after_string.split_once("</string>")?;
+    plist_string(&contents, "CFBundleVersion")
+}
+
+/// Read one string value from an XML property list.
+pub(crate) fn plist_string(contents: &str, key: &str) -> Option<String> {
+    let (_, after_key) = contents.split_once(&format!("<key>{key}</key>"))?;
+    let (_, after_tag) = after_key.split_once("<string>")?;
+    let (value, _) = after_tag.split_once("</string>")?;
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
 }

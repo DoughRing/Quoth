@@ -73,6 +73,15 @@ impl Completion {
 }
 
 impl DictationSession {
+    /// A session with no worker behind it, for testing state changes.
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self {
+            commands: mpsc::channel().0,
+            completion: Arc::new(Completion::new()),
+        }
+    }
+
     pub fn stop(&self) -> Result<(), String> {
         self.commands
             .send(SessionInput::Stop)
