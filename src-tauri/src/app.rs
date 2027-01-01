@@ -268,6 +268,14 @@ pub fn run() {
         ])
         .setup(|app| {
             let handle = app.handle();
+            // LSUIElement keeps the bundle out of the Dock at launch, but
+            // Tauri/Wry otherwise defaults to a regular activation policy when
+            // it creates the dictation window.  Set the runtime policy too so
+            // opening that window cannot promote Quoth to a Dock application.
+            #[cfg(target_os = "macos")]
+            if let Err(error) = handle.set_activation_policy(tauri::ActivationPolicy::Accessory) {
+                eprintln!("quoth: could not set accessory activation policy: {error}");
+            }
             if let Err(error) = crate::deployment::deploy_bundled_helpers(handle) {
                 eprintln!("quoth: bundled helper deployment failed: {error}");
             }

@@ -7111,6 +7111,12 @@ else
                 [ -f "$_TAURI_DIR/src/app.rs" ] && \
                 grep -q 'tauri::Builder' "$_TAURI_DIR/src/app.rs" && echo yes || echo no)"
     fi
+    if [ -f "$_TAURI_DIR/src/app.rs" ]; then
+        check "Rust/Tauri: runtime accessory activation policy" \
+            "yes" "$(grep -q 'set_activation_policy' "$_TAURI_DIR/src/app.rs" && grep -q 'ActivationPolicy::Accessory' "$_TAURI_DIR/src/app.rs" && echo yes || echo no)"
+        check "Tauri: bundle keeps LSUIElement" \
+            "yes" "$(grep -q 'LSUIElement' "$_TAURI_DIR/Info.plist" && echo yes || echo no)"
+    fi
     if [ -f "$_TAURI_DIR/build.rs" ]; then
         check "Rust/Tauri: build script invokes tauri-build" \
             "yes" "$(grep -q 'tauri_build::build' "$_TAURI_DIR/build.rs" && echo yes || echo no)"

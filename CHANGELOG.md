@@ -29,6 +29,8 @@
 
 ### Bug fixes
 
+- **Menu-bar-only activation** — the Tauri app now explicitly uses the macOS accessory activation policy at startup, so creating the dictation window no longer promotes Quoth to a Dock application.
+
 - **Tray menu layout and selection state** — Dictation and Text to Speech controls are grouped directly in the tray menu instead of outer submenus. Model, Language, and Speech Speed remain submenus, and their selections plus dictation cleanup use native check items that stay synchronized with saved settings. **Install Local TTS…** appears only when the local environment is missing; once installed, **Speech Speed**, **Voice Mixer…**, and **Sentence Pause…** stay together in the Text to Speech section, and the menu refreshes after installation.
 
 - **Native dictation integration hardening** — the Rust/Tauri panel now has a real **Hotkeys…** editor for all three global shortcuts, generation-safe hotkey starts with synchronized editor text, native pasteboard snapshot/read-receipt restoration, automatic Dictation AI Cleanup with the configured cleanup model, and consistent `QUOTH_DATA_DIR` / `TTS_SOCK` handling. Tray refreshes and checkmark updates are serialized to prevent stale menu state.
