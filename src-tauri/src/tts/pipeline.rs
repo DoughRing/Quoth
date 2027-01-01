@@ -339,6 +339,7 @@ pub(crate) fn play_with_afplay(
             if let Ok(child) = spawn_quoth_audio(&helper) {
                 match play_with_quoth_audio_child(child, &path, cancel, &playback_started) {
                     Ok(()) => return Ok(()),
+                    Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
                     Err(_) if !playback_started.load(std::sync::atomic::Ordering::Acquire) => {
                         // The helper could not start or exited before producing
                         // output. Try afplay without duplicating any audio.
@@ -347,12 +348,21 @@ pub(crate) fn play_with_afplay(
                 }
             }
         }
-        let mut child = Command::new("afplay")
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        cancel.wait_while_paused();
+        cancel.check()?;
+        let afplay = Command::new("afplay")
             .arg(&path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()?;
+            .spawn();
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        let mut child = afplay?;
 
         // afplay is only the fallback when the native helper is unavailable.
         // The deployed quoth-audio helper uses AVAudioPlayer.pause()/play() so
@@ -426,6 +436,25 @@ fn spawn_quoth_audio(helper: &std::path::Path) -> std::io::Result<std::process::
         .spawn()
 }
 
+#[cfg(target_os = "macos")]
+fn record_quoth_audio_output(
+    line: &str,
+    helper_ready: &mut bool,
+    playback_started: &std::sync::atomic::AtomicBool,
+    done: &mut bool,
+) {
+    if line.is_empty() {
+        return;
+    }
+    if line == "READY" {
+        *helper_ready = true;
+    } else if line == "DONE" {
+        *done = true;
+    } else {
+        playback_started.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 fn play_with_quoth_audio(
     helper: &std::path::Path,
@@ -445,7 +474,6 @@ fn play_with_quoth_audio_child(
     playback_started: &std::sync::atomic::AtomicBool,
 ) -> Result<(), TtsError> {
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::sync::atomic::Ordering;
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -453,6 +481,8 @@ fn play_with_quoth_audio_child(
     let status_path = audio_path.with_extension("status");
     let (sender, receiver) = mpsc::channel();
     let mut reader = None;
+    let mut helper_ready = false;
+    let mut start_sent = false;
     let mut done = false;
     let mut exit_status = None;
     let mut playback_result: Result<(), TtsError> = Ok(());
@@ -495,11 +525,7 @@ fn play_with_quoth_audio_child(
         // The helper holds the first item until START. An initial PAUSE is
         // therefore ordered before playback even for very short audio.
         let initially_paused = cancel.is_paused();
-        let commands = if initially_paused {
-            "PAUSE\nSTART\n"
-        } else {
-            "START\n"
-        };
+        let commands = if initially_paused { "PAUSE\n" } else { "" };
         stdin.write_all(format!("{request}{commands}").as_bytes())?;
         let mut signalled_paused = initially_paused;
         playback_result = loop {
@@ -508,10 +534,16 @@ fn play_with_quoth_audio_child(
             }
 
             while let Ok(line) = receiver.try_recv() {
-                playback_started.store(true, Ordering::Release);
-                if line == "DONE" {
-                    done = true;
-                }
+                record_quoth_audio_output(&line, &mut helper_ready, playback_started, &mut done);
+            }
+
+            if done && !start_sent {
+                break Err(TtsError::Provider(
+                    "quoth-audio completed before START".into(),
+                ));
+            }
+            if done && start_sent {
+                break Ok(());
             }
 
             let paused = cancel.is_paused();
@@ -519,6 +551,23 @@ fn play_with_quoth_audio_child(
                 let command = if paused { "PAUSE\n" } else { "RESUME\n" };
                 stdin.write_all(command.as_bytes())?;
                 signalled_paused = paused;
+            }
+
+            if helper_ready && !start_sent {
+                if cancel.is_cancelled() {
+                    break Err(TtsError::Cancelled);
+                }
+                // Recheck immediately before START so a pause arriving during
+                // helper preparation is ordered before playback begins.
+                let paused = cancel.is_paused();
+                if paused != signalled_paused {
+                    let command = if paused { "PAUSE\n" } else { "RESUME\n" };
+                    stdin.write_all(command.as_bytes())?;
+                    signalled_paused = paused;
+                }
+                stdin.write_all(b"START\n")?;
+                start_sent = true;
+                continue;
             }
 
             match child.try_wait() {
@@ -538,6 +587,7 @@ fn play_with_quoth_audio_child(
         Ok(())
     })();
 
+    let final_status = exit_status.or_else(|| child.try_wait().ok().flatten());
     let _ = child.kill();
     let _ = child.wait();
     if let Some(handle) = reader.take() {
@@ -546,10 +596,7 @@ fn play_with_quoth_audio_child(
     // The child can exit before the reader thread forwards its final DONE.
     // Join and drain once more before deciding whether playback completed.
     while let Ok(line) = receiver.try_recv() {
-        playback_started.store(true, Ordering::Release);
-        if line == "DONE" {
-            done = true;
-        }
+        record_quoth_audio_output(&line, &mut helper_ready, playback_started, &mut done);
     }
     let mut error_output = String::new();
     if let Some(mut stderr) = child.stderr.take() {
@@ -558,8 +605,8 @@ fn play_with_quoth_audio_child(
     let result = match setup_result {
         Err(error) => Err(error),
         Ok(()) => {
-            if let Some(status) = exit_status {
-                if status.success() && done {
+            if let Some(status) = final_status {
+                if status.success() && done && start_sent {
                     Ok(())
                 } else if status.success() {
                     Err(TtsError::Provider(
@@ -600,6 +647,24 @@ mod tests {
     use crate::preprocess::{PreprocessError, PreprocessOutput, PreprocessStage};
     use std::sync::Mutex;
     use std::time::Instant;
+
+    #[cfg(target_os = "macos")]
+    fn run_playback_with_timeout(
+        helper: &std::path::Path,
+        audio: &std::path::Path,
+        cancel: CancellationToken,
+    ) -> Result<(), TtsError> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let helper = helper.to_path_buf();
+        let audio = audio.to_path_buf();
+        std::thread::spawn(move || {
+            let result = play_with_quoth_audio(&helper, &audio, &cancel);
+            let _ = sender.send(result);
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("quoth-audio playback did not exit")
+    }
 
     #[derive(Default)]
     struct EventLog {
@@ -884,6 +949,8 @@ while True:
     elif command == "START":
         record("ready")
         print("1.000", flush=True)
+    else:
+        print("READY", flush=True)
 "#
         .replace("LOG_PATH", &format!("{:?}", log.to_string_lossy()))
         .replace("FINISH_PATH", &format!("{:?}", finish.to_string_lossy()));
@@ -940,14 +1007,14 @@ while True:
         std::fs::write(&audio, b"audio").unwrap();
         std::fs::write(
             &helper,
-            "#!/bin/sh\nwhile IFS= read -r line; do\n    if [ \"$line\" = \"START\" ]; then\n        printf '1.000\\nDONE\\n'\n        exit 0\n    fi\ndone\n",
+            "#!/bin/sh\nwhile IFS= read -r line; do\n    if [ \"$line\" = \"START\" ]; then\n        sleep 0.1\n        printf '1.000\\nDONE\\n'\n        exit 0\n    else\n        printf 'READY\\n'\n    fi\ndone\n",
         )
         .unwrap();
         let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&helper, permissions).unwrap();
 
-        let result = play_with_quoth_audio(&helper, &audio, &CancellationToken::new());
+        let result = run_playback_with_timeout(&helper, &audio, CancellationToken::new());
         assert!(
             result.is_ok(),
             "completed playback was reported as an early exit: {result:?}"
@@ -963,12 +1030,16 @@ while True:
         let helper = directory.path().join("quoth-audio");
         let audio = directory.path().join("audio.wav");
         std::fs::write(&audio, b"audio").unwrap();
-        std::fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\nwhile IFS= read -r line; do\n    if [ \"$line\" = \"START\" ]; then\n        sleep 0.1\n        exit 0\n    else\n        printf 'READY\\n'\n    fi\ndone\n",
+        )
+        .unwrap();
         let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&helper, permissions).unwrap();
 
-        let result = play_with_quoth_audio(&helper, &audio, &CancellationToken::new());
+        let result = run_playback_with_timeout(&helper, &audio, CancellationToken::new());
         assert!(matches!(result, Err(TtsError::Provider(_))));
     }
 }

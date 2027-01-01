@@ -144,6 +144,12 @@ class QueuePlayer: NSObject, AVAudioPlayerDelegate {
                     pauseMs: pauseMs
                 )
                 DispatchQueue.main.async { [self] in
+                    // Rust waits for READY before sending START. The item is
+                    // queued before that command can start playback.
+                    if manualStart {
+                        print("READY")
+                        fflush(stdout)
+                    }
                     // Print duration immediately so bash can generate the next sentence.
                     // Failed items use 0.000 but still unblock the reader.
                     print(String(format: "%.3f", item.duration))
@@ -186,13 +192,17 @@ class QueuePlayer: NSObject, AVAudioPlayerDelegate {
                 // Hold silently if paused so the sentence begins exactly on resume.
                 writeStatus(item, pausedTime: paused ? 0 : -1)
                 if paused { return }
-                if !player.play() {
+                if !player.isPlaying && !player.play() {
                     finishCurrent(player: player)
                 }
             }
 
             let delay = Double(item.pauseMs) / 1000.0
-            if delay > 0 {
+            if manualStart {
+                // Let already queued PAUSE/RESUME commands run before the
+                // first audio callback. This closes the short-audio START race.
+                DispatchQueue.main.async(execute: startPlaying)
+            } else if delay > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: startPlaying)
             } else {
                 startPlaying()
@@ -236,7 +246,7 @@ class QueuePlayer: NSObject, AVAudioPlayerDelegate {
         } else {
             let virtualStart = Date().timeIntervalSince1970 - player.currentTime
             writeStatus(item, pausedTime: -1, epochOverride: virtualStart)
-            if !player.play() {
+            if !player.isPlaying && !player.play() {
                 finishCurrent(player: player)
             }
         }
