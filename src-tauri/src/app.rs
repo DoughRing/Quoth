@@ -4,7 +4,7 @@ use crate::hotkey_tap::{self, HotkeyEvent};
 use crate::hotkeys::{Hotkey, HotkeyConfig};
 use crate::preprocess::PreprocessPipeline;
 use crate::transcript::TranscriptBuffer;
-use crate::tts::pipeline::{AfplayPlayback, SimpleSentenceSplitter, TtsPipeline};
+use crate::tts::pipeline::{NativePlayback, SimpleSentenceSplitter, TtsPipeline};
 use crate::tts::{CancellationToken, ProviderRegistry, TtsRequest};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -1908,7 +1908,7 @@ fn start_read_aloud(app: &AppHandle<Wry>) -> Result<(), String> {
         PreprocessPipeline::from_environment(),
         Arc::new(SimpleSentenceSplitter),
         provider,
-        Arc::new(AfplayPlayback),
+        Arc::new(NativePlayback),
     )
     .with_sentence_pause(sentence_pause);
     let app_handle = app.clone();

@@ -64,6 +64,8 @@ func unmute() -> Bool {
 // Outputs to stdout:
 //   duration   (float, immediately after prepareToPlay)
 //   DONE       (after playback finishes)
+// With --rust, also reads START/PAUSE/RESUME, holds playback until START, adds
+// READY and PLAYING, and exits at end of input. See src-tauri/src/tts/playback.rs.
 // Writes STATUS_FILE with: epoch\nduration\noffset\nsent_len\n
 
 private struct PlayItem {
@@ -159,6 +161,10 @@ class QueuePlayer: NSObject, AVAudioPlayerDelegate {
                 }
             }
             DispatchQueue.main.async { [self] in
+                // The app keeps stdin open until it is finished with this
+                // helper. End of input means it stopped, quit, or crashed, so
+                // never play on (or wait forever while paused) without it.
+                if manualStart { exit(0) }
                 self.stdinOpen = false
                 if !self.playing { CFRunLoopStop(CFRunLoopGetMain()) }
             }
@@ -192,9 +198,7 @@ class QueuePlayer: NSObject, AVAudioPlayerDelegate {
                 // Hold silently if paused so the sentence begins exactly on resume.
                 writeStatus(item, pausedTime: paused ? 0 : -1)
                 if paused { return }
-                if !player.isPlaying && !player.play() {
-                    finishCurrent(player: player)
-                }
+                beginOrFinish(player)
             }
 
             let delay = Double(item.pauseMs) / 1000.0
@@ -208,6 +212,19 @@ class QueuePlayer: NSObject, AVAudioPlayerDelegate {
                 startPlaying()
             }
             return
+        }
+    }
+
+    /// Start or continue the current item. Rust treats PLAYING as proof that
+    /// audio was heard, so only report it once the player has really started.
+    private func beginOrFinish(_ player: AVAudioPlayer) {
+        guard player.isPlaying || player.play() else {
+            finishCurrent(player: player)
+            return
+        }
+        if manualStart {
+            print("PLAYING")
+            fflush(stdout)
         }
     }
 
@@ -246,9 +263,7 @@ class QueuePlayer: NSObject, AVAudioPlayerDelegate {
         } else {
             let virtualStart = Date().timeIntervalSince1970 - player.currentTime
             writeStatus(item, pausedTime: -1, epochOverride: virtualStart)
-            if !player.isPlaying && !player.play() {
-                finishCurrent(player: player)
-            }
+            beginOrFinish(player)
         }
     }
 

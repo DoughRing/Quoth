@@ -7,6 +7,7 @@
 //! speech endpoint rather than a vendor-specific API.
 
 pub mod pipeline;
+mod playback;
 
 use base64::Engine as _;
 use serde::Deserialize;
@@ -694,7 +695,7 @@ impl KokoroProvider {
         lang_code: &str,
         cancel: &CancellationToken,
     ) -> Result<TtsAudio, TtsError> {
-        let output_path = temporary_audio_path();
+        let output_path = temporary_audio_path("wav");
         let result = (|| -> Result<TtsAudio, TtsError> {
             let mut child = Command::new(&self.config.python)
                 .arg(&self.config.script)
@@ -1184,7 +1185,7 @@ fn cleanup_daemon_audio(audio_path: &str) {
     }
 }
 
-fn temporary_audio_path() -> PathBuf {
+fn temporary_audio_path(extension: &str) -> PathBuf {
     static NEXT_PATH: AtomicU64 = AtomicU64::new(0);
     let sequence = NEXT_PATH.fetch_add(1, Ordering::Relaxed);
     let timestamp = SystemTime::now()
@@ -1192,7 +1193,7 @@ fn temporary_audio_path() -> PathBuf {
         .unwrap_or_default()
         .as_nanos();
     env::temp_dir().join(format!(
-        "quoth-tts-{}-{timestamp}-{sequence}.wav",
+        "quoth-tts-{}-{timestamp}-{sequence}.{extension}",
         std::process::id()
     ))
 }
